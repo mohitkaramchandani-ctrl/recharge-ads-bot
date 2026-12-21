@@ -103,7 +103,7 @@ if prompt := st.chat_input("e.g., Avana ka last 30 days ka spend, conversions au
     with st.chat_message("assistant"):
         with st.spinner("Google Ads data fetch aur analyze ho raha hai..."):
             response = gemini_client.models.generate_content(
-                model="gemini-2.5-flash",
+                model="gemini-3.5-flash-lite",
                 contents=prompt,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
