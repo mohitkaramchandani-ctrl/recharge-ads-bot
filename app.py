@@ -23,6 +23,13 @@ if not st.session_state.authenticated:
             st.error("Galat password!")
     st.stop()
 
+# Sidebar button to reset chat when switching clients
+with st.sidebar:
+    st.markdown("### Controls")
+    if st.button("🗑️ Clear Chat (New Client)"):
+        st.session_state.messages = []
+        st.rerun()
+
 # Initialize Google Ads Client using environment variables / Streamlit Secrets
 def get_ads_client():
     config = {
@@ -84,8 +91,12 @@ You have access to two tools:
 1. list_mcc_accounts: to discover child account IDs and names under the MCC.
 2. run_gaql_query: to run Google Ads Query Language (GAQL) queries for spend, clicks, impressions, conversions, search terms, keywords, etc.
 
-Always convert cost_micros by dividing by 1,000,000 to show actual currency amounts.
-Respond concisely in Hinglish with clean Markdown tables and actionable optimization insights.
+STRICT RULES:
+1. CONTEXT MEMORY: Always remember the account ID, campaign name, and date range from earlier messages in this conversation. For follow-up questions (like "negative keywords batao" or "aur detail do"), keep using the SAME account, campaign, and date range unless the user explicitly mentions a different one.
+2. EXACT DATA ONLY: Never invent, guess, or contradict numbers from your GAQL results. If a search term has 0 conversions in the data, NEVER call it high-converting in your insights.
+3. CURRENCY & COST: Always convert cost_micros by dividing by 1,000,000 to show actual currency amounts. Use the correct currency symbol for that account (e.g., £ for UK accounts like Hollowood, ₹ for Indian accounts).
+4. DATE RANGE: Always state the exact date range you queried in your response. If no data is returned, say "No data found" instead of guessing.
+5. Respond concisely in Hinglish with clean Markdown tables and actionable optimization insights.
 """
 
 if "messages" not in st.session_state:
@@ -100,15 +111,23 @@ if prompt := st.chat_input("e.g., Avana ka last 30 days ka spend, conversions au
     with st.chat_message("user"):
         st.markdown(prompt)
 
+    # Build conversation history so Gemini remembers previous account/campaign/date range
+    gemini_contents = []
+    for msg in st.session_state.messages:
+        role = "user" if msg["role"] == "user" else "model"
+        gemini_contents.append(
+            types.Content(role=role, parts=[types.Part.from_text(text=msg["content"])])
+        )
+
     with st.chat_message("assistant"):
         with st.spinner("Google Ads data fetch aur analyze ho raha hai..."):
             response = gemini_client.models.generate_content(
                 model="gemini-3.5-flash-lite",
-                contents=prompt,
+                contents=gemini_contents,
                 config=types.GenerateContentConfig(
                     system_instruction=SYSTEM_PROMPT,
                     tools=[list_mcc_accounts, run_gaql_query],
-                    temperature=0.2,
+                    temperature=0.0,
                 ),
             )
             answer = response.text
