@@ -17,19 +17,10 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# ---------------- FUTURISTIC ANIMATED CSS ----------------
+# ---------------- CLEAN SAFE CSS (No opacity:0 hang risk) ----------------
 st.markdown(
     """
     <style>
-    @keyframes pulseDot {
-        0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
-        70% { box-shadow: 0 0 0 8px rgba(16, 185, 129, 0); }
-        100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-    }
-    @keyframes fadeSlideIn {
-        from { opacity: 0; transform: translateY(8px); }
-        to { opacity: 1; transform: translateY(0); }
-    }
     .hero-banner {
         background: linear-gradient(135deg, #0F172A 0%, #1E293B 55%, #0F2942 100%);
         border: 1px solid rgba(56, 189, 248, 0.35);
@@ -41,14 +32,12 @@ st.markdown(
         align-items: center;
         flex-wrap: wrap;
         gap: 12px;
-        animation: fadeSlideIn 0.5s ease-out;
-        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.25);
+        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
     }
     .hero-title {
         color: #F8FAFC;
         font-size: 1.55rem;
         font-weight: 800;
-        letter-spacing: -0.02em;
         margin: 0;
     }
     .hero-sub {
@@ -67,14 +56,12 @@ st.markdown(
         border-radius: 999px;
         font-size: 0.8rem;
         font-weight: 700;
-        letter-spacing: 0.04em;
     }
     .live-dot {
         width: 8px;
         height: 8px;
         background: #10B981;
         border-radius: 50%;
-        animation: pulseDot 1.8s infinite;
     }
     .date-badge {
         background: rgba(56, 189, 248, 0.14);
@@ -91,23 +78,20 @@ st.markdown(
         padding: 16px 18px;
         border-radius: 14px;
         box-shadow: 0 4px 12px rgba(15, 23, 42, 0.05);
-        transition: all 0.25s cubic-bezier(0.22, 1, 0.36, 1);
-        animation: fadeSlideIn 0.45s ease-out;
+        transition: transform 0.2s ease, box-shadow 0.2s ease;
     }
     div[data-testid="stMetric"]:hover {
-        transform: translateY(-4px);
+        transform: translateY(-3px);
         border-color: #38BDF8;
-        box-shadow: 0 12px 24px rgba(14, 165, 233, 0.16);
+        box-shadow: 0 10px 20px rgba(14, 165, 233, 0.14);
     }
     div[data-testid="stMetricLabel"] p {
         color: #64748B !important;
         font-weight: 600 !important;
-        font-size: 0.85rem !important;
     }
     div[data-testid="stMetricValue"] {
         color: #0F172A !important;
         font-weight: 800 !important;
-        font-size: 1.55rem !important;
     }
     .health-card {
         border-radius: 14px;
@@ -117,11 +101,6 @@ st.markdown(
         background: #FFFFFF;
         color: #0F172A;
         box-shadow: 0 2px 8px rgba(15, 23, 42, 0.04);
-        transition: transform 0.2s ease, box-shadow 0.2s ease;
-    }
-    .health-card:hover {
-        transform: translateY(-2px);
-        box-shadow: 0 8px 18px rgba(15, 23, 42, 0.08);
     }
     .health-critical { border-left: 5px solid #EF4444; }
     .health-warning { border-left: 5px solid #F59E0B; }
@@ -129,19 +108,25 @@ st.markdown(
     .hc-title { font-weight: 700; font-size: 1rem; margin-bottom: 4px; color: #0F172A; }
     .hc-desc { font-size: 0.9rem; color: #475569; margin-bottom: 6px; }
     .hc-sol { font-size: 0.88rem; color: #0369A1; font-weight: 600; }
-    button[data-baseweb="tab"] {
-        font-weight: 600 !important;
-        padding: 10px 18px !important;
-        border-radius: 10px 10px 0 0 !important;
-        transition: background-color 0.2s ease;
-    }
     </style>
     """,
     unsafe_allow_html=True,
 )
 
+# ---------------- SAFE SECRET HELPER ----------------
+def get_secret(key: str, default: str = "") -> str:
+    val = os.getenv(key)
+    if val:
+        return val
+    try:
+        if key in st.secrets:
+            return str(st.secrets[key])
+    except Exception:
+        pass
+    return default
+
 # ---------------- AUTH GATE ----------------
-APP_PASSWORD = os.getenv("APP_PASSWORD", "recharge2026")
+APP_PASSWORD = get_secret("APP_PASSWORD", "recharge2026")
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
@@ -185,12 +170,15 @@ def get_currency_symbol(code: str) -> str:
 
 def get_ads_client():
     config = {
-        "client_id": os.environ["GOOGLE_ADS_CLIENT_ID"],
-        "client_secret": os.environ["GOOGLE_ADS_CLIENT_SECRET"],
-        "refresh_token": os.environ["GOOGLE_ADS_REFRESH_TOKEN"],
-        "login_customer_id": os.environ["GOOGLE_ADS_LOGIN_CUSTOMER_ID"],
+        "client_id": get_secret("GOOGLE_ADS_CLIENT_ID"),
+        "client_secret": get_secret("GOOGLE_ADS_CLIENT_SECRET"),
+        "refresh_token": get_secret("GOOGLE_ADS_REFRESH_TOKEN"),
+        "login_customer_id": get_secret("GOOGLE_ADS_LOGIN_CUSTOMER_ID").replace("-", "").strip(),
         "use_proto_plus": True,
     }
+    missing = [k for k, v in config.items() if k != "use_proto_plus" and not v]
+    if missing:
+        raise ValueError(f"Missing Google Ads secrets: {', '.join(missing)}")
     return GoogleAdsClient.load_from_dict(config)
 
 def flatten_dict(d, parent_key="", sep="."):
@@ -214,7 +202,7 @@ def pct_delta(curr_val: float, prev_val: float):
 def fetch_mcc_accounts():
     client = get_ads_client()
     ga_service = client.get_service("GoogleAdsService")
-    login_id = os.environ["GOOGLE_ADS_LOGIN_CUSTOMER_ID"]
+    login_id = get_secret("GOOGLE_ADS_LOGIN_CUSTOMER_ID").replace("-", "").strip()
     query = """
         SELECT
             customer_client.id,
@@ -245,4 +233,144 @@ def fetch_campaign_metrics(customer_id: str, start_str: str, end_str: str):
     if not clean_id.isdigit():
         return pd.DataFrame()
     client = get_ads_client()
-    ga_service = client.get_service
+    ga_service = client.get_service("GoogleAdsService")
+    query = f"""
+        SELECT
+            campaign.id,
+            campaign.name,
+            campaign.status,
+            metrics.cost_micros,
+            metrics.impressions,
+            metrics.clicks,
+            metrics.conversions,
+            metrics.conversions_value,
+            metrics.search_impression_share,
+            metrics.search_budget_lost_impression_share,
+            metrics.search_rank_lost_impression_share
+        FROM campaign
+        WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+          AND campaign.status != 'REMOVED'
+          AND metrics.impressions > 0
+        ORDER BY metrics.cost_micros DESC
+    """
+    rows = []
+    for batch in ga_service.search_stream(customer_id=clean_id, query=query):
+        for row in batch.results:
+            m = row.metrics
+            spend = round(m.cost_micros / 1_000_000, 2)
+            impr = int(m.impressions)
+            clicks = int(m.clicks)
+            conv = round(float(m.conversions), 2)
+            conv_val = round(float(m.conversions_value), 2)
+            ctr = round((clicks / impr * 100), 2) if impr > 0 else 0.0
+            cpc = round((spend / clicks), 2) if clicks > 0 else 0.0
+            cpa = round((spend / conv), 2) if conv > 0 else 0.0
+            cvr = round((conv / clicks * 100), 2) if clicks > 0 else 0.0
+            roas = round((conv_val / spend), 2) if spend > 0 else 0.0
+            sis = round(m.search_impression_share * 100, 1) if m.search_impression_share else 0.0
+            lost_b = round(m.search_budget_lost_impression_share * 100, 1) if m.search_budget_lost_impression_share else 0.0
+            lost_r = round(m.search_rank_lost_impression_share * 100, 1) if m.search_rank_lost_impression_share else 0.0
+            rows.append({
+                "Campaign": row.campaign.name,
+                "Status": row.campaign.status.name,
+                "Spend": spend,
+                "Impressions": impr,
+                "Clicks": clicks,
+                "CTR (%)": ctr,
+                "Avg CPC": cpc,
+                "Conversions": conv,
+                "CVR (%)": cvr,
+                "CPA": cpa,
+                "ROAS": roas,
+                "Search IS (%)": sis,
+                "Lost IS Budget (%)": lost_b,
+                "Lost IS Rank (%)": lost_r,
+            })
+    return pd.DataFrame(rows)
+
+@st.cache_data(ttl=600)
+def fetch_daily_trend(customer_id: str, start_str: str, end_str: str):
+    clean_id = customer_id.replace("-", "").strip()
+    if not clean_id.isdigit():
+        return pd.DataFrame()
+    client = get_ads_client()
+    ga_service = client.get_service("GoogleAdsService")
+    query = f"""
+        SELECT
+            segments.date,
+            metrics.cost_micros,
+            metrics.clicks,
+            metrics.conversions
+        FROM customer
+        WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+        ORDER BY segments.date ASC
+    """
+    rows = []
+    for batch in ga_service.search_stream(customer_id=clean_id, query=query):
+        for row in batch.results:
+            rows.append({
+                "Date": row.segments.date,
+                "Spend": round(row.metrics.cost_micros / 1_000_000, 2),
+                "Clicks": int(row.metrics.clicks),
+                "Conversions": round(float(row.metrics.conversions), 2),
+            })
+    return pd.DataFrame(rows)
+
+@st.cache_data(ttl=600)
+def fetch_conversion_actions(customer_id: str):
+    clean_id = customer_id.replace("-", "").strip()
+    if not clean_id.isdigit():
+        return []
+    client = get_ads_client()
+    ga_service = client.get_service("GoogleAdsService")
+    query = """
+        SELECT
+            conversion_action.id,
+            conversion_action.resource_name,
+            conversion_action.name,
+            conversion_action.category,
+            conversion_action.status,
+            conversion_action.primary_for_goal,
+            conversion_action.counting_type,
+            conversion_action.type
+        FROM conversion_action
+        WHERE conversion_action.status = 'ENABLED'
+    """
+    actions = []
+    for batch in ga_service.search_stream(customer_id=clean_id, query=query):
+        for row in batch.results:
+            ca = row.conversion_action
+            actions.append({
+                "id": str(ca.id),
+                "resource_name": ca.resource_name,
+                "name": ca.name,
+                "category": ca.category.name,
+                "status": ca.status.name,
+                "primary": bool(ca.primary_for_goal),
+                "counting": ca.counting_type.name,
+                "type": ca.type_.name,
+            })
+    return actions
+
+@st.cache_data(ttl=600)
+def fetch_conv_action_perf(customer_id: str, start_str: str, end_str: str):
+    clean_id = customer_id.replace("-", "").strip()
+    if not clean_id.isdigit():
+        return pd.DataFrame()
+    client = get_ads_client()
+    ga_service = client.get_service("GoogleAdsService")
+    query = f"""
+        SELECT
+            segments.conversion_action_name,
+            metrics.all_conversions,
+            metrics.conversions
+        FROM customer
+        WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
+    """
+    rows = []
+    for batch in ga_service.search_stream(customer_id=clean_id, query=query):
+        for row in batch.results:
+            rows.append({
+                "Conversion Action": row.segments.conversion_action_name,
+                "Primary Conv": round(float(row.metrics.conversions), 2),
+                "All Conv
