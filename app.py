@@ -586,7 +586,6 @@ def fetch_placements(customer_id: str, start_str: str, end_str: str, campaign_id
             metrics.cost_micros,
             metrics.impressions,
             metrics.clicks,
-            metrics.video_views,
             metrics.conversions
         FROM group_placement_view
         WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
@@ -608,7 +607,6 @@ def fetch_placements(customer_id: str, start_str: str, end_str: str, campaign_id
                 "Spend": round(row.metrics.cost_micros / 1_000_000, 2),
                 "Impressions": int(row.metrics.impressions),
                 "Clicks": int(row.metrics.clicks),
-                "Video Views": int(row.metrics.video_views),
                 "Conversions": round(float(row.metrics.conversions), 2),
             })
     return pd.DataFrame(rows)
@@ -657,9 +655,6 @@ def fetch_video_engagement(customer_id: str, start_str: str, end_str: str, campa
     resource = "campaign" if campaign_id else "customer"
     query = f"""
         SELECT
-            metrics.video_views,
-            metrics.video_view_rate,
-            metrics.average_cpv,
             metrics.video_quartile_p25_rate,
             metrics.video_quartile_p50_rate,
             metrics.video_quartile_p75_rate,
@@ -670,16 +665,10 @@ def fetch_video_engagement(customer_id: str, start_str: str, end_str: str, campa
     """
     client = get_ads_client()
     ga_service = client.get_service("GoogleAdsService")
-    total_views = 0
-    vr_list, cpv_list, q25, q50, q75, q100 = [], [], [], [], [], []
+    q25, q50, q75, q100 = [], [], [], []
     for batch in ga_service.search_stream(customer_id=clean_id, query=query):
         for row in batch.results:
             m = row.metrics
-            total_views += int(m.video_views)
-            if m.video_view_rate:
-                vr_list.append(m.video_view_rate * 100)
-            if m.average_cpv:
-                cpv_list.append(m.average_cpv / 1_000_000)
             if m.video_quartile_p25_rate:
                 q25.append(m.video_quartile_p25_rate * 100)
             if m.video_quartile_p50_rate:
@@ -688,12 +677,9 @@ def fetch_video_engagement(customer_id: str, start_str: str, end_str: str, campa
                 q75.append(m.video_quartile_p75_rate * 100)
             if m.video_quartile_p100_rate:
                 q100.append(m.video_quartile_p100_rate * 100)
-    if total_views == 0 and not q25:
+    if not any([q25, q50, q75, q100]):
         return {}
     return {
-        "views": total_views,
-        "view_rate": sum(vr_list) / len(vr_list) if vr_list else 0.0,
-        "avg_cpv": sum(cpv_list) / len(cpv_list) if cpv_list else 0.0,
         "p25": sum(q25) / len(q25) if q25 else 0.0,
         "p50": sum(q50) / len(q50) if q50 else 0.0,
         "p75": sum(q75) / len(q75) if q75 else 0.0,
@@ -1062,8 +1048,8 @@ with t_overview:
                 t_cpa = (t_spend / t_conv) if t_conv > 0 else 0.0
 
                 p_spend = prev_df["Spend"].sum() if not prev_df.empty else 0.0
-                p_clicks = int(prev_df["Clicks"].sum()) if not prev_df.empty else 0
-                p_impr = int(prev_df["Impressions"].sum()) if not prev_df.empty else 0
+                p_clicks = int(prev_df["Clicks"].sum()) if not prev_df.empty else 0.0
+                p_impr = int(prev_df["Impressions"].sum()) if not prev_df.empty else 0.0
                 p_conv = prev_df["Conversions"].sum() if not prev_df.empty else 0.0
                 p_ctr = (p_clicks / p_impr * 100) if p_impr > 0 else 0.0
                 p_cpa = (p_spend / p_conv) if p_conv > 0 else 0.0
@@ -1148,80 +1134,90 @@ with t_aud:
             # --- Demographics: Age & Gender ---
             d1, d2 = st.columns(2)
             with d1:
-                age_df = fetch_age_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
-                if not age_df.empty:
-                    fig_age = px.bar(age_df, x="Age Range", y="Spend", color="Conversions", text_auto=True, title=f"Age Range Breakdown ({curr_code})")
-                    st.plotly_chart(fig_age, use_container_width=True)
-                else:
-                    st.info("Age breakdown data available nahi hai.")
+                try:
+                    age_df = fetch_age_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                    if not age_df.empty:
+                        st.plotly_chart(px.bar(age_df, x="Age Range", y="Spend", color="Conversions", text_auto=True, title=f"Age Range Breakdown ({curr_code})"), use_container_width=True)
+                    else:
+                        st.info("Age breakdown data available nahi hai.")
+                except Exception:
+                    st.info("Age breakdown is campaign/channel ke liye available nahi hai.")
             with d2:
-                gen_df = fetch_gender_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
-                if not gen_df.empty:
-                    fig_gen = px.pie(gen_df, names="Gender", values="Spend", hole=0.45, title=f"Gender Spend Share ({curr_code})")
-                    st.plotly_chart(fig_gen, use_container_width=True)
-                else:
-                    st.info("Gender breakdown data available nahi hai.")
+                try:
+                    gen_df = fetch_gender_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                    if not gen_df.empty:
+                        st.plotly_chart(px.pie(gen_df, names="Gender", values="Spend", hole=0.45, title=f"Gender Spend Share ({curr_code})"), use_container_width=True)
+                    else:
+                        st.info("Gender breakdown data available nahi hai.")
+                except Exception:
+                    st.info("Gender breakdown is campaign/channel ke liye available nahi hai.")
 
             st.divider()
 
             # --- Best Time Heatmap (Day of Week x Hour) & Device ---
             t1, t2 = st.columns([2, 1])
             with t1:
-                dh_df = fetch_day_hour_heatmap(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
-                if not dh_df.empty:
-                    metric_choice = st.radio("Heatmap Metric:", ["Conversions", "Clicks", "Spend"], horizontal=True)
-                    day_order = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
-                    piv = dh_df.pivot_table(index="Day", columns="Hour", values=metric_choice, aggfunc="sum", fill_value=0)
-                    piv = piv.reindex([d for d in day_order if d in piv.index])
-                    fig_hm = px.imshow(
-                        piv,
-                        aspect="auto",
-                        color_continuous_scale="Blues",
-                        title=f"Best Performing Time Heatmap ({metric_choice})",
-                        labels=dict(x="Hour of Day (0-23)", y="Day", color=metric_choice),
-                    )
-                    st.plotly_chart(fig_hm, use_container_width=True)
-                else:
-                    st.info("Day/Hour data available nahi hai.")
+                try:
+                    dh_df = fetch_day_hour_heatmap(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                    if not dh_df.empty:
+                        metric_choice = st.radio("Heatmap Metric:", ["Conversions", "Clicks", "Spend"], horizontal=True)
+                        day_order = ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"]
+                        piv = dh_df.pivot_table(index="Day", columns="Hour", values=metric_choice, aggfunc="sum", fill_value=0)
+                        piv = piv.reindex([d for d in day_order if d in piv.index])
+                        fig_hm = px.imshow(
+                            piv,
+                            aspect="auto",
+                            color_continuous_scale="Blues",
+                            title=f"Best Performing Time Heatmap ({metric_choice})",
+                            labels=dict(x="Hour of Day (0-23)", y="Day", color=metric_choice),
+                        )
+                        st.plotly_chart(fig_hm, use_container_width=True)
+                    else:
+                        st.info("Day/Hour data available nahi hai.")
+                except Exception:
+                    st.info("Day/Hour heatmap available nahi hai.")
             with t2:
-                dev_df = fetch_device_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
-                if not dev_df.empty:
-                    st.markdown("#### 📱 Device Breakdown")
-                    st.plotly_chart(px.bar(dev_df, x="Device", y="Spend", color="Conversions", text_auto=True), use_container_width=True)
-                    st.dataframe(dev_df, use_container_width=True, hide_index=True)
+                try:
+                    dev_df = fetch_device_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                    if not dev_df.empty:
+                        st.markdown("#### 📱 Device Breakdown")
+                        st.plotly_chart(px.bar(dev_df, x="Device", y="Spend", color="Conversions", text_auto=True), use_container_width=True)
+                        st.dataframe(dev_df, use_container_width=True, hide_index=True)
+                except Exception:
+                    st.info("Device breakdown available nahi hai.")
 
             st.divider()
 
             # --- Video / Display Section: Engagement, Placements & Topics ---
             st.markdown("### 📺 Video & Display Insights (Placements, Topics & Engagement)")
-            vid_data = fetch_video_engagement(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
-            if vid_data:
-                v1, v2, v3, v4 = st.columns(4)
-                v1.metric("Video Views", f"{vid_data['views']:,}")
-                v2.metric("View Rate", f"{vid_data['view_rate']:.2f}%")
-                v3.metric("Avg CPV", f"{curr_sym}{vid_data['avg_cpv']:.4f}")
-                v4.metric("100% Completed", f"{vid_data['p100']:.1f}%")
-                funnel_df = pd.DataFrame({
-                    "Stage": ["25% Watched", "50% Watched", "75% Watched", "100% Watched"],
-                    "Rate (%)": [vid_data["p25"], vid_data["p50"], vid_data["p75"], vid_data["p100"]],
-                })
-                st.plotly_chart(px.bar(funnel_df, x="Stage", y="Rate (%)", text_auto=".1f", title="Video Watch Retention Funnel"), use_container_width=True)
+            try:
+                vid_data = fetch_video_engagement(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                if vid_data:
+                    funnel_df = pd.DataFrame({
+                        "Stage": ["25% Watched", "50% Watched", "75% Watched", "100% Watched"],
+                        "Rate (%)": [vid_data["p25"], vid_data["p50"], vid_data["p75"], vid_data["p100"]],
+                    })
+                    st.plotly_chart(px.bar(funnel_df, x="Stage", y="Rate (%)", text_auto=".1f", title="Video Watch Retention Funnel (%)"), use_container_width=True)
+            except Exception:
+                st.caption("Video retention funnel is selection ke liye available nahi hai.")
 
             p1, p2 = st.columns(2)
             with p1:
                 st.markdown("#### 🌐 Top Placements (Channels / Websites / Apps)")
-                pl_df = fetch_placements(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                try:
+                    pl_df = fetch_placements(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                except Exception:
+                    pl_df = pd.DataFrame()
+
                 if not pl_df.empty:
                     pl_df["CTR (%)"] = (pl_df["Clicks"] / pl_df["Impressions"] * 100).round(2).fillna(0.0)
                     st.dataframe(pl_df, use_container_width=True, hide_index=True)
 
-                    # ---- 1. SMART RULE-BASED TARGETING & EXCLUSION ----
                     st.markdown("##### ⚡ Smart Placement Suggestions & 1-Click Exclude")
                     good_pl = pl_df[
                         (pl_df["Conversions"] > 0)
                         | ((pl_df["Impressions"] >= 100) & (pl_df["CTR (%)"] >= pl_df["CTR (%)"].median()) & (pl_df["Clicks"] > 0))
-                        | (pl_df["Video Views"] >= max(pl_df["Video Views"].median(), 1))
-                    ].sort_values(["Conversions", "CTR (%)", "Video Views"], ascending=[False, False, False]).head(15)
+                    ].sort_values(["Conversions", "CTR (%)"], ascending=[False, False]).head(15)
 
                     bad_pl = pl_df[(pl_df["Conversions"] == 0) & (pl_df["Spend"] > 0)].sort_values("Spend", ascending=False).head(10)
 
@@ -1264,7 +1260,7 @@ with t_aud:
                             c_txt, c_act = st.columns([3, 1])
                             with c_txt:
                                 st.markdown(
-                                    f"**{prow['Placement']}** (`{prow['Type']}`) — Spend: {curr_sym}{prow['Spend']:,.2f} | Views: {int(prow['Video Views']):,} | CTR: {prow['CTR (%)']}% | 0 Conv"
+                                    f"**{prow['Placement']}** (`{prow['Type']}`) — Spend: {curr_sym}{prow['Spend']:,.2f} | CTR: {prow['CTR (%)']}% | 0 Conv"
                                 )
                             with c_act:
                                 if st.button("🚫 Exclude", key=f"excl_{sel_camp_id}_{i}", use_container_width=True):
@@ -1280,19 +1276,18 @@ with t_aud:
                                     else:
                                         st.error(msg)
 
-                    # ---- 2. AI PLACEMENT SCANNER (Kids / Games / Irrelevant Apps) ----
                     st.markdown("##### 🤖 AI Placement Scanner (Kids / Games / Junk Detector)")
                     if st.button("✨ Scan Placements with Gemini AI", key=f"ai_pl_scan_{sel_camp_id}", use_container_width=True):
                         with st.spinner("Gemini placements ko scan karke irrelevant channels/apps pakad raha hai..."):
                             try:
                                 gemini_client = genai.Client(api_key=get_secret("GEMINI_API_KEY"))
-                                scan_data = pl_df[["Placement", "Type", "URL", "Spend", "Impressions", "Clicks", "Video Views", "CTR (%)", "Conversions"]].head(40).to_string(index=False)
+                                scan_data = pl_df[["Placement", "Type", "URL", "Spend", "Impressions", "Clicks", "CTR (%)", "Conversions"]].head(40).to_string(index=False)
                                 scan_prompt = (
                                     f"Campaign: {chosen_label} | Currency: {curr_code}\n"
                                     f"Placements Data:\n{scan_data}\n\n"
                                     "In placements ko audit karke Hinglish mein crisp table do:\n"
                                     "1. **Exclude Immediately (Kids / Rhymes / Gaming / Irrelevant Apps / High Spend 0 Conv)** — exact naam, reason, aur saved spend.\n"
-                                    "2. **Add / Focus (High Intent / High CTR / High Video Views / Converting Channels)** — exact naam aur kyun keep karna chahiye.\n"
+                                    "2. **Add / Focus (High Intent / High CTR / Converting Channels)** — exact naam aur kyun keep karna chahiye.\n"
                                     "Sirf diye gaye data par based exact naam aur numbers likhna."
                                 )
                                 res = gemini_client.models.generate_content(
@@ -1307,11 +1302,14 @@ with t_aud:
                     st.info("Is selection ke liye placement data available nahi hai (Search campaigns mein placements nahi hote).")
             with p2:
                 st.markdown("#### 🏷️ Content Topics")
-                tp_df = fetch_content_topics(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
-                if not tp_df.empty:
-                    st.dataframe(tp_df, use_container_width=True, hide_index=True)
-                else:
-                    st.info("Is selection ke liye content topic data available nahi hai.")
+                try:
+                    tp_df = fetch_content_topics(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
+                    if not tp_df.empty:
+                        st.dataframe(tp_df, use_container_width=True, hide_index=True)
+                    else:
+                        st.info("Is selection ke liye content topic data available nahi hai.")
+                except Exception:
+                    st.info("Content topic data is selection ke liye available nahi hai.")
         except Exception as e:
             st.error(f"Audience & Placements Tab Error: {e}")
 
