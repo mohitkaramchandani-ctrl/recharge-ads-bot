@@ -255,8 +255,7 @@ def get_currency_symbol(code: str) -> str:
 
 def get_ads_client():
     config = {
-        "developer_token": get_secret("GOOGLE_ADS_DEVELOPER_TOKEN"),
-        "client_id": get_secret("GOOGLE_ADS_CLIENT_ID"),
+**({"developer_token": t} if (t := get_secret("GOOGLE_ADS_DEVELOPER_TOKEN")) else {}),        "client_id": get_secret("GOOGLE_ADS_CLIENT_ID"),
         "client_secret": get_secret("GOOGLE_ADS_CLIENT_SECRET"),
         "refresh_token": get_secret("GOOGLE_ADS_REFRESH_TOKEN"),
         "login_customer_id": get_secret("GOOGLE_ADS_LOGIN_CUSTOMER_ID").replace("-", "").strip(),
