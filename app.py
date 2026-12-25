@@ -186,7 +186,10 @@ def get_secret(key: str, default: str = "") -> str:
     return default
 
 # ---------------- AUTH GATE ----------------
-APP_PASSWORD = get_secret("APP_PASSWORD", "recharge2026")
+APP_PASSWORD = get_secret("APP_PASSWORD")
+if not APP_PASSWORD:
+    st.error("APP_PASSWORD secret set karo.")
+    st.stop()
 if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 
@@ -252,6 +255,7 @@ def get_currency_symbol(code: str) -> str:
 
 def get_ads_client():
     config = {
+        "developer_token": get_secret("GOOGLE_ADS_DEVELOPER_TOKEN"),
         "client_id": get_secret("GOOGLE_ADS_CLIENT_ID"),
         "client_secret": get_secret("GOOGLE_ADS_CLIENT_SECRET"),
         "refresh_token": get_secret("GOOGLE_ADS_REFRESH_TOKEN"),
@@ -303,9 +307,12 @@ def generate_ai_text_safe(prompt, system_instruction: str = "", tools=None, temp
             break
     return f"⚠️ AI Error: {last_err}"
 
+def money(v, sym):
+    return f"{sym}{v:,.2f}" if pd.notna(v) else "—"
+
 def render_campaign_html_table(df: pd.DataFrame, curr_sym: str) -> str:
     tot_spend = float(df["Spend"].fillna(0).sum())
-    tot_budget = float(df["Daily Budget"].fillna(0).sum())
+    tot_budget = float(df[df["Status"] == "ENABLED"].drop_duplicates("Budget ID")["Daily Budget"].sum())
     tot_impr = int(df["Impressions"].fillna(0).sum())
     tot_clicks = int(df["Clicks"].fillna(0).sum())
     tot_conv = float(df["Conversions"].fillna(0).sum())
@@ -330,7 +337,7 @@ def render_campaign_html_table(df: pd.DataFrame, curr_sym: str) -> str:
             f'<td class="num">{curr_sym}{float(r["Avg CPC"] or 0):,.2f}</td>'
             f'<td class="num">{float(r["Conversions"] or 0):,.2f}</td>'
             f'<td class="num">{float(r["CVR (%)"] or 0):.2f}%</td>'
-            f'<td class="num">{curr_sym}{float(r["CPA"] or 0):,.2f}</td>'
+            f'<td class="num">{money(r["CPA"], curr_sym)}</td>'
             f'<td class="num">{float(r["Search IS (%)"] or 0):.1f}%</td>'
             f'<td class="num">{float(r["Lost IS Budget (%)"] or 0):.1f}%</td>'
             f'<td class="num">{float(r["Lost IS Rank (%)"] or 0):.1f}%</td>'
@@ -411,6 +418,7 @@ def fetch_campaign_metrics(customer_id: str, start_str: str, end_str: str):
             campaign.status,
             campaign.advertising_channel_type,
             campaign.bidding_strategy_type,
+            campaign_budget.id,
             campaign_budget.amount_micros,
             metrics.cost_micros,
             metrics.impressions,
@@ -438,7 +446,7 @@ def fetch_campaign_metrics(customer_id: str, start_str: str, end_str: str):
             conv_val = round(float(m.conversions_value), 2)
             ctr = round((clicks / impr * 100), 2) if impr > 0 else 0.0
             cpc = round((spend / clicks), 2) if clicks > 0 else 0.0
-            cpa = round((spend / conv), 2) if conv > 0 else 0.0
+            cpa = round((spend / conv), 2) if conv > 0 else float("nan")
             cvr = round((conv / clicks * 100), 2) if clicks > 0 else 0.0
             roas = round((conv_val / spend), 2) if spend > 0 else 0.0
             sis = round(m.search_impression_share * 100, 1) if m.search_impression_share else 0.0
@@ -446,6 +454,7 @@ def fetch_campaign_metrics(customer_id: str, start_str: str, end_str: str):
             lost_r = round(m.search_rank_lost_impression_share * 100, 1) if m.search_rank_lost_impression_share else 0.0
             rows.append({
                 "Campaign ID": str(row.campaign.id),
+                "Budget ID": row.campaign_budget.id,
                 "Campaign": row.campaign.name,
                 "Channel": row.campaign.advertising_channel_type.name,
                 "Status": row.campaign.status.name,
@@ -884,11 +893,14 @@ def fetch_quality_scores(customer_id: str):
             ad_group_criterion.quality_info.quality_score,
             ad_group_criterion.quality_info.post_click_quality_score,
             ad_group_criterion.quality_info.creative_quality_score,
-            ad_group_criterion.quality_info.search_predicted_ctr
+            ad_group_criterion.quality_info.search_predicted_ctr,
+            metrics.cost_micros
         FROM keyword_view
         WHERE ad_group_criterion.status = 'ENABLED'
           AND campaign.status = 'ENABLED'
           AND ad_group_criterion.quality_info.quality_score > 0
+          AND segments.date DURING LAST_30_DAYS
+        ORDER BY metrics.cost_micros DESC
         LIMIT 150
     """
     rows = []
@@ -971,23 +983,12 @@ def fetch_wasted_search_terms(customer_id: str, start_str: str, end_str: str):
     clean_id = customer_id.replace("-", "").strip()
     if not clean_id.isdigit():
         return pd.DataFrame()
-    client = get_ads_client()
-    ga_service = client.get_service("GoogleAdsService")
+    ga_service = get_ads_client().get_service("GoogleAdsService")
     query = f"""
-        SELECT
-            campaign.id,
-            campaign.name,
-            search_term_view.search_term,
-            metrics.cost_micros,
-            metrics.clicks,
-            metrics.impressions,
-            metrics.conversions
+        SELECT campaign.id, campaign.name, search_term_view.search_term,
+               metrics.cost_micros, metrics.clicks, metrics.impressions, metrics.conversions
         FROM search_term_view
         WHERE segments.date BETWEEN '{start_str}' AND '{end_str}'
-          AND metrics.conversions = 0
-          AND metrics.cost_micros > 0
-        ORDER BY metrics.cost_micros DESC
-        LIMIT 100
     """
     rows = []
     for batch in ga_service.search_stream(customer_id=clean_id, query=query):
@@ -996,12 +997,16 @@ def fetch_wasted_search_terms(customer_id: str, start_str: str, end_str: str):
                 "Campaign ID": str(row.campaign.id),
                 "Campaign": row.campaign.name,
                 "Search Term": row.search_term_view.search_term,
-                "Spend": round(row.metrics.cost_micros / 1_000_000, 2),
+                "Spend": row.metrics.cost_micros / 1_000_000,
                 "Clicks": int(row.metrics.clicks),
                 "Impressions": int(row.metrics.impressions),
                 "Conversions": float(row.metrics.conversions),
             })
-    return pd.DataFrame(rows)
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows).groupby(["Campaign ID", "Campaign", "Search Term"], as_index=False).sum()
+    df = df[(df["Conversions"] == 0) & (df["Spend"] > 0)]
+    return df.sort_values("Spend", ascending=False).head(100).round(2)
 
 @st.cache_data(ttl=600)
 def fetch_winning_search_terms(customer_id: str, start_str: str, end_str: str):
@@ -1079,7 +1084,8 @@ def run_keyword_planner(customer_id: str, seed_keywords: list, site_url: str, ge
             "Low Bid": round(m.low_top_of_page_bid_micros / 1_000_000, 2) if m.low_top_of_page_bid_micros else 0.0,
             "High Bid": round(m.high_top_of_page_bid_micros / 1_000_000, 2) if m.high_top_of_page_bid_micros else 0.0,
         })
-    return pd.DataFrame(rows).sort_values("Avg Monthly Searches", ascending=False).head(100)
+    df = pd.DataFrame(rows)
+    return df if df.empty else df.sort_values("Avg Monthly Searches", ascending=False).head(100)
 
 # ---------------- AUTO-FIX & CREATION MUTATIONS ----------------
 def apply_conversion_action_fix(customer_id: str, resource_name: str, fix_type: str):
@@ -1120,6 +1126,11 @@ def exclude_placement_from_campaign(customer_id: str, campaign_id: str, exact_id
     elif placement_type == "YOUTUBE_VIDEO" and exact_id:
         vid_id = exact_id.split("v=")[-1].split("&")[0] if "v=" in exact_id else exact_id.rstrip("/").split("/")[-1]
         criterion.youtube_video.video_id = vid_id
+    elif placement_type == "MOBILE_APPLICATION" and exact_id:
+        app = exact_id.replace("mobileapp::", "")
+        if not app.startswith(("1-", "2-")):
+            app = ("1-" if app.isdigit() else "2-") + app
+        criterion.mobile_application.app_id = app
     else:
         criterion.placement.url = placement_url or exact_id
 
@@ -1166,129 +1177,108 @@ def add_positive_keyword_to_adgroup(customer_id: str, ad_group_id: str, term: st
     except Exception as e:
         return False, f"API Error: {str(e)}"
 
-def create_paused_search_campaign(
-    customer_id: str,
-    camp_name: str,
-    daily_budget_val: float,
-    bidding_type: str,
-    target_val: float,
-    geo_id: str,
-    lang_id: str,
-    include_search_partners: bool,
-    start_dt: date,
-    ad_group_name: str,
-    keywords_list: list,
-    default_match: str,
-    final_url: str,
-    headlines: list,
-    descriptions: list,
-):
-    clean_id = customer_id.replace("-", "").strip()
-    client = get_ads_client()
-
+def create_paused_search_campaign(customer_id, camp_name, daily_budget_val, bidding_type, target_val,
+                                  geo_id, lang_id, include_search_partners, start_dt, ad_group_name,
+                                  keywords_list, default_match, final_url, headlines, descriptions):
+    cid = customer_id.replace("-", "").strip()
+    keywords = [k.strip() for k in keywords_list if k.strip()]
+    if not keywords or not final_url.startswith("https://"):
+        return False, "Kam se kam 1 keyword aur https:// wala Final URL do."
     try:
-        # 1. Budget
-        budget_svc = client.get_service("CampaignBudgetService")
-        b_op = client.get_type("CampaignBudgetOperation")
-        b = b_op.create
-        b.name = f"Budget - {camp_name} - {int(time.time())}"
-        b.amount_micros = int(daily_budget_val * 1_000_000)
-        b.delivery_method = client.enums.BudgetDeliveryMethodEnum.STANDARD
-        budget_rn = budget_svc.mutate_campaign_budgets(customer_id=clean_id, operations=[b_op]).results[0].resource_name
+        client = get_ads_client()
+        budget_rn = client.get_service("CampaignBudgetService").campaign_budget_path(cid, "-1")
+        camp_rn = client.get_service("CampaignService").campaign_path(cid, "-2")
+        ag_rn = client.get_service("AdGroupService").ad_group_path(cid, "-3")
+        ops = []
 
-        # 2. Campaign (Strictly PAUSED for safety)
-        camp_svc = client.get_service("CampaignService")
-        c_op = client.get_type("CampaignOperation")
-        c = c_op.create
+        def new(field):
+            op = client.get_type("MutateOperation")
+            ops.append(op)
+            return getattr(op, field).create
+
+        b = new("campaign_budget_operation")
+        b.resource_name = budget_rn
+        b.name = f"Budget - {camp_name} - {int(time.time())}"
+        b.amount_micros = round(daily_budget_val * 100) * 10_000
+        b.explicitly_shared = False
+
+        c = new("campaign_operation")
+        c.resource_name = camp_rn
         c.name = camp_name
-        c.advertising_channel_type = client.enums.AdvertisingChannelTypeEnum.SEARCH
-        c.status = client.enums.CampaignStatusEnum.PAUSED
         c.campaign_budget = budget_rn
-        c.start_date = start_dt.strftime("%Y%m%d")
+        c.status = client.enums.CampaignStatusEnum.PAUSED
+        c.advertising_channel_type = client.enums.AdvertisingChannelTypeEnum.SEARCH
+        c.contains_eu_political_advertising = (
+            client.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING)
+        if "start_date_time" in type(c).pb(c).DESCRIPTOR.fields_by_name:
+            c.start_date_time = f"{start_dt:%Y-%m-%d} 00:00:00"
+        else:
+            c.start_date = f"{start_dt:%Y%m%d}"
         c.network_settings.target_google_search = True
         c.network_settings.target_search_network = include_search_partners
         c.network_settings.target_content_network = False
+        c.geo_target_type_setting.positive_geo_target_type = client.enums.PositiveGeoTargetTypeEnum.PRESENCE
 
+        micros = round(target_val * 100) * 10_000
         if bidding_type == "Maximize Clicks":
-            c.target_spend.cpc_bid_ceiling_micros = int(target_val * 1_000_000) if target_val > 0 else 0
+            c._pb.target_spend.SetInParent()
+            if micros:
+                c.target_spend.cpc_bid_ceiling_micros = micros
         elif bidding_type == "Maximize Conversions":
-            c.maximize_conversions.target_cpa_micros = int(target_val * 1_000_000) if target_val > 0 else 0
+            c._pb.maximize_conversions.SetInParent()
+            if micros:
+                c.maximize_conversions.target_cpa_micros = micros
         elif bidding_type == "Maximize Conversion Value":
-            c.maximize_conversion_value.target_roas = float(target_val) if target_val > 0 else 0.0
-        elif bidding_type == "Manual CPC":
-            c.manual_cpc.enhanced_cpc_enabled = False
+            c._pb.maximize_conversion_value.SetInParent()
+            if target_val:
+                c.maximize_conversion_value.target_roas = float(target_val)
+        else:
+            c._pb.manual_cpc.SetInParent()
 
-        camp_rn = camp_svc.mutate_campaigns(customer_id=clean_id, operations=[c_op]).results[0].resource_name
+        geo = new("campaign_criterion_operation")
+        geo.campaign = camp_rn
+        geo.location.geo_target_constant = f"geoTargetConstants/{geo_id}"
+        lang = new("campaign_criterion_operation")
+        lang.campaign = camp_rn
+        lang.language.language_constant = f"languageConstants/{lang_id}"
 
-        # 3. Geo & Language Targeting (Prevents Worldwide Spend Leak)
-        cc_svc = client.get_service("CampaignCriterionService")
-        geo_op = client.get_type("CampaignCriterionOperation")
-        geo_op.create.campaign = camp_rn
-        geo_op.create.location.geo_target_constant = client.get_service("GeoTargetConstantService").geo_target_constant_path(geo_id)
-
-        lang_op = client.get_type("CampaignCriterionOperation")
-        lang_op.create.campaign = camp_rn
-        lang_op.create.language.language_constant = client.get_service("GoogleAdsService").language_constant_path(lang_id)
-        cc_svc.mutate_campaign_criteria(customer_id=clean_id, operations=[geo_op, lang_op])
-
-        # 4. Ad Group
-        ag_svc = client.get_service("AdGroupService")
-        ag_op = client.get_type("AdGroupOperation")
-        ag = ag_op.create
+        ag = new("ad_group_operation")
+        ag.resource_name = ag_rn
         ag.name = ad_group_name
         ag.campaign = camp_rn
-        ag.status = client.enums.AdGroupStatusEnum.ENABLED
         ag.type_ = client.enums.AdGroupTypeEnum.SEARCH_STANDARD
-        if bidding_type == "Manual CPC" and target_val > 0:
-            ag.cpc_bid_micros = int(target_val * 1_000_000)
-        ag_rn = ag_svc.mutate_ad_groups(customer_id=clean_id, operations=[ag_op]).results[0].resource_name
+        ag.status = client.enums.AdGroupStatusEnum.ENABLED
+        if bidding_type == "Manual CPC" and micros:
+            ag.cpc_bid_micros = micros
 
-        # 5. Keywords
-        agc_svc = client.get_service("AdGroupCriterionService")
-        kw_ops = []
-        for kw in keywords_list:
-            kw_clean = kw.strip()
-            if not kw_clean:
-                continue
-            k_op = client.get_type("AdGroupCriterionOperation")
-            kc = k_op.create
-            kc.ad_group = ag_rn
-            kc.status = client.enums.AdGroupCriterionStatusEnum.ENABLED
-            kc.keyword.text = kw_clean.strip("[]\"")
-            if kw_clean.startswith("[") and kw_clean.endswith("]"):
-                kc.keyword.match_type = client.enums.KeywordMatchTypeEnum.EXACT
-            elif kw_clean.startswith("\"") and kw_clean.endswith("\""):
-                kc.keyword.match_type = client.enums.KeywordMatchTypeEnum.PHRASE
-            else:
-                kc.keyword.match_type = getattr(client.enums.KeywordMatchTypeEnum, default_match)
-            kw_ops.append(k_op)
-        if kw_ops:
-            agc_svc.mutate_ad_group_criteria(customer_id=clean_id, operations=kw_ops)
+        for kw in keywords:
+            k = new("ad_group_criterion_operation")
+            k.ad_group = ag_rn
+            k.status = client.enums.AdGroupCriterionStatusEnum.ENABLED
+            match = default_match
+            if kw.startswith("[") and kw.endswith("]"):
+                match = "EXACT"
+            elif kw.startswith('"') and kw.endswith('"'):
+                match = "PHRASE"
+            k.keyword.text = kw.strip('[]"')
+            k.keyword.match_type = getattr(client.enums.KeywordMatchTypeEnum, match)
 
-        # 6. Responsive Search Ad
-        ad_svc = client.get_service("AdGroupAdService")
-        ad_op = client.get_type("AdGroupAdOperation")
-        ad = ad_op.create
+        ad = new("ad_group_ad_operation")
         ad.ad_group = ag_rn
         ad.status = client.enums.AdGroupAdStatusEnum.ENABLED
         ad.ad.final_urls.append(final_url)
+        rsa = ad.ad.responsive_search_ad
+        for target, texts in ((rsa.headlines, headlines[:15]), (rsa.descriptions, descriptions[:4])):
+            for text in dict.fromkeys(texts):
+                asset = client.get_type("AdTextAsset")
+                asset.text = text.strip()
+                target.append(asset)
 
-        for hl in headlines[:15]:
-            t = client.get_type("AdTextAsset")
-            t.text = hl.strip()[:30]
-            if t.text:
-                ad.ad.responsive_search_ad.headlines.append(t)
-        for ds in descriptions[:4]:
-            t = client.get_type("AdTextAsset")
-            t.text = ds.strip()[:90]
-            if t.text:
-                ad.ad.responsive_search_ad.descriptions.append(t)
-
-        ad_svc.mutate_ad_group_ads(customer_id=clean_id, operations=[ad_op])
+        client.get_service("GoogleAdsService").mutate(customer_id=cid, mutate_operations=ops)
         fetch_campaign_metrics.clear()
-        return True, f"✅ Campaign `{camp_name}` safely **PAUSED** mode mein create ho gaya ({bidding_type}, {len(kw_ops)} keywords, Geo & Language attached)!"
+        return True, f"✅ `{camp_name}` PAUSED mode mein ban gaya ({len(keywords)} keywords)."
     except Exception as e:
-        return False, f"Campaign Creation Error: {str(e)}"
+        return False, f"Campaign Creation Error (kuch bhi create nahi hua): {e}"
 
 # ---------------- AI TOOLS ----------------
 def list_mcc_accounts() -> str:
@@ -1300,6 +1290,8 @@ def run_gaql_query(customer_id: str, query: str) -> str:
     clean_id = customer_id.replace("-", "").strip()
     if not clean_id.isdigit():
         return f"GAQL Error: Invalid customer_id '{customer_id}'. Use digits only."
+    if clean_id != st.session_state.get("active_cid"):
+        return "GAQL Error: sirf selected account allowed hai."
     client = get_ads_client()
     ga_service = client.get_service("GoogleAdsService")
     try:
@@ -1341,13 +1333,13 @@ with st.sidebar:
         ["Last 7 Days", "Last 14 Days", "Last 30 Days", "This Month", "Custom"],
         index=2,
     )
-    today = date.today()
+    today = date.today() - timedelta(days=1)
     if date_option == "Last 7 Days":
-        start_date, end_date = today - timedelta(days=7), today
+        start_date, end_date = today - timedelta(days=6), today
     elif date_option == "Last 14 Days":
-        start_date, end_date = today - timedelta(days=14), today
+        start_date, end_date = today - timedelta(days=13), today
     elif date_option == "Last 30 Days":
-        start_date, end_date = today - timedelta(days=30), today
+        start_date, end_date = today - timedelta(days=29), today
     elif date_option == "This Month":
         start_date, end_date = today.replace(day=1), today
     else:
@@ -1362,6 +1354,8 @@ with st.sidebar:
     prev_start = prev_end - timedelta(days=period_days - 1)
 
     st.caption(f"Currency: **{curr_code}** ({curr_sym.strip()})")
+    st.session_state["active_cid"] = selected_account["customer_id"]
+    write_ok = st.toggle("✏️ Live account changes allow karein", key=f"w_{selected_account['customer_id']}")
     st.caption(f"Comparing vs: `{prev_start}` to `{prev_end}`")
     st.divider()
 
@@ -1394,8 +1388,8 @@ campaigns_df = pd.DataFrame()
 if selected_account["customer_id"]:
     try:
         campaigns_df = fetch_campaign_metrics(selected_account["customer_id"], str(start_date), str(end_date))
-    except Exception:
-        campaigns_df = pd.DataFrame()
+    except Exception as e:
+        st.error(f"Campaign data error: {e}")
 
 # ---------------- 8 MODULAR TABS ----------------
 t_overview, t_aud, t_health, t_quality, t_waste, t_kp, t_creator, t_chat = st.tabs([
@@ -1442,7 +1436,7 @@ with t_overview:
                 k2.metric("Clicks", f"{t_clicks:,}", pct_delta(t_clicks, p_clicks))
                 k3.metric("Avg CTR", f"{t_ctr:.2f}%", pct_delta(t_ctr, p_ctr))
                 k4.metric("Conversions", f"{t_conv:,.2f}", pct_delta(t_conv, p_conv))
-                k5.metric("Avg CPA", f"{curr_sym}{t_cpa:,.2f}" if t_conv > 0 else "N/A", pct_delta(t_cpa, p_cpa), delta_color="inverse")
+                k5.metric("Avg CPA", f"{curr_sym}{t_cpa:,.2f}" if t_conv > 0 else "N/A", pct_delta(t_cpa, p_cpa) if t_conv > 0 else None, delta_color="inverse")
 
                 st.divider()
                 c1, c2 = st.columns(2)
@@ -1461,7 +1455,7 @@ with t_overview:
                         )
                         st.plotly_chart(fig_trend, use_container_width=True)
                 with c2:
-                    scatter_df = df[df["Spend"] > 0].copy()
+                    scatter_df = df[(df["Spend"] > 0) & (df["Conversions"] > 0)].copy()
                     scatter_df["Bubble"] = scatter_df["Spend"].clip(lower=1)
                     fig_eff = px.scatter(
                         scatter_df,
@@ -1561,6 +1555,9 @@ with t_aud:
             try:
                 geo_df = fetch_geo_breakdown(selected_account["customer_id"], str(start_date), str(end_date), sel_camp_id)
                 if not geo_df.empty:
+                    names = {v: k for k, v in GEO_TARGETS.items()}
+                    geo_df.insert(0, "Country", geo_df["Country Criterion ID"].map(names).fillna("Other"))
+                if not geo_df.empty:
                     st.dataframe(geo_df, use_container_width=True, hide_index=True)
                 else:
                     st.info("Location data available nahi hai.")
@@ -1617,7 +1614,7 @@ with t_aud:
                             with c_txt:
                                 st.markdown(f"**{prow['Placement']}** (`{prow['Type']}`) — Spend: {curr_sym}{prow['Spend']:,.2f} | CTR: {prow['CTR (%)']}% | 0 Conv")
                             with c_act:
-                                if st.button("🚫 Exclude", key=f"excl_{sel_camp_id}_{i}", use_container_width=True):
+                                if st.button("🚫 Exclude", key=f"excl_{sel_camp_id}_{i}", disabled=not write_ok, use_container_width=True):
                                     ok, msg = exclude_placement_from_campaign(
                                         selected_account["customer_id"],
                                         sel_camp_id,
@@ -1676,7 +1673,7 @@ with t_health:
                 if act["primary"] and act["category"] in micro_categories:
                     issues.append({"severity": "critical", "title": f"Micro-Action as Primary: {act['name']}", "desc": f"`{act['category']}` Primary set hai.", "solution": "`Secondary` par switch karo.", "fix_type": "SET_SECONDARY", "resource_name": act["resource_name"], "id": act["id"]})
                 if act["primary"] and conv_count == 0:
-                    issues.append({"severity": "warning", "title": f"0 Conversions (Active Primary): {act['name']}", "desc": f"{start_date} se {end_date} tak 0 conversions.", "solution": "GTM check karo ya Secondary bana do.", "fix_type": "SET_SECONDARY", "resource_name": act["resource_name"], "id": act["id"]})
+                    issues.append({"severity": "warning", "title": f"0 Conversions (Active Primary): {act['name']}", "desc": f"{start_date} se {end_date} tak 0 conversions.", "solution": "Pehle GTM Preview / Tag Assistant se tag check karo.", "fix_type": None, "resource_name": act["resource_name"], "id": act["id"]})
 
             if not issues:
                 st.markdown('<div class="health-card health-ok"><div class="hc-title">✅ Conversion Tracking Healthy Hai!</div><div class="hc-desc">Koi major issue nahi mila.</div></div>', unsafe_allow_html=True)
@@ -1689,7 +1686,7 @@ with t_health:
                         st.markdown(f'<div class="health-card {css_cls}"><div class="hc-title">{iss["title"]}</div><div class="hc-desc">{iss["desc"]}</div><div class="hc-sol">💡 Solution: {iss["solution"]}</div></div>', unsafe_allow_html=True)
                     with c_btn:
                         st.write("")
-                        if st.button("✅ Apply Fix", key=f"fix_{idx}_{iss['id']}", use_container_width=True):
+                        if st.button("✅ Apply Fix", key=f"fix_{idx}_{iss['id']}", disabled=not (write_ok and iss["fix_type"]), use_container_width=True):
                             ok, msg = apply_conversion_action_fix(selected_account["customer_id"], iss["resource_name"], iss["fix_type"])
                             if ok:
                                 st.success(msg)
@@ -1780,7 +1777,7 @@ with t_waste:
                         with c1:
                             st.markdown(f"**{wrow['Search Term']}** — *{wrow['Ad Group']}* ({wrow['Conversions']} Conv, CPA: {curr_sym}{wrow['CPA']:,.2f})")
                         with c2:
-                            if st.button("➕ Add Keyword", key=f"add_kw_{i}_{wrow['Ad Group ID']}", use_container_width=True):
+                            if st.button("➕ Add Keyword", key=f"add_kw_{i}_{wrow['Ad Group ID']}", disabled=not write_ok, use_container_width=True):
                                 ok, msg = add_positive_keyword_to_adgroup(selected_account["customer_id"], wrow["Ad Group ID"], wrow["Search Term"], pos_match)
                                 if ok:
                                     st.success(msg)
@@ -1804,7 +1801,7 @@ with t_waste:
                     with c1:
                         st.markdown(f"**{wrow['Search Term']}** — *{wrow['Campaign']}* | Spend: {curr_sym}{wrow['Spend']:,.2f}")
                     with c2:
-                        if st.button("🚫 Add Negative", key=f"neg_{i}_{wrow['Campaign ID']}", use_container_width=True):
+                        if st.button("🚫 Add Negative", key=f"neg_{i}_{wrow['Campaign ID']}", disabled=not write_ok, use_container_width=True):
                             ok, msg = add_negative_keyword_to_campaign(selected_account["customer_id"], wrow["Campaign ID"], wrow["Search Term"], neg_match)
                             if ok:
                                 st.success(msg)
@@ -1888,7 +1885,7 @@ with t_creator:
             new_headlines = st.text_area("RSA Headlines (ek line mein ek, max 30 chars, kam se kam 3):", height=105)
             new_descriptions = st.text_area("RSA Descriptions (ek line mein ek, max 90 chars, kam se kam 2):", height=85)
 
-            submitted = st.form_submit_button("✅ Create PAUSED Campaign in Google Ads", type="primary")
+            submitted = st.form_submit_button("✅ Create PAUSED Campaign in Google Ads", type="primary", disabled=not write_ok)
             if submitted:
                 kw_list = [k.strip() for k in new_kws.splitlines() if k.strip()]
                 hl_list = [h.strip() for h in new_headlines.splitlines() if h.strip()]
@@ -1974,7 +1971,7 @@ with t_chat:
                 answer = generate_ai_text_safe(
                     gemini_contents,
                     system_instruction=SYSTEM_PROMPT,
-                    tools=[list_mcc_accounts, run_gaql_query],
+                    tools=[run_gaql_query],
                     temperature=0.0,
                 )
                 st.markdown(answer)

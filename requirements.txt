@@ -2,4 +2,4 @@ streamlit
 pandas
 plotly
 google-genai
-google-ads
+google-ads>=35.2.0
