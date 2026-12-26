@@ -10,6 +10,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 import ai_campaign
+import ai_ads
 from google import genai
 from google.genai import types
 from google.ads.googleads.client import GoogleAdsClient
@@ -1065,7 +1066,8 @@ def run_keyword_planner(customer_id: str, seed_keywords: list, site_url: str, ge
     request = client.get_type("GenerateKeywordIdeasRequest")
     request.customer_id = clean_id
     request.language = client.get_service("GoogleAdsService").language_constant_path(lang_id)
-    request.geo_target_constants.append(client.get_service("GeoTargetConstantService").geo_target_constant_path(geo_id))
+    for g in geo_id if isinstance(geo_id, list) else [geo_id]:
+        request.geo_target_constants.append(f"geoTargetConstants/{g}")
     request.keyword_plan_network = client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
 
     if seed_keywords and site_url:
@@ -1090,6 +1092,27 @@ def run_keyword_planner(customer_id: str, seed_keywords: list, site_url: str, ge
         })
     df = pd.DataFrame(rows)
     return df if df.empty else df.sort_values("Avg Monthly Searches", ascending=False).head(100)
+
+def keyword_metrics(customer_id: str, keywords: list, geo_ids: list, lang_id: str):
+    client = get_ads_client()
+    request = client.get_type("GenerateKeywordHistoricalMetricsRequest")
+    request.customer_id = customer_id.replace("-", "").strip()
+    request.keywords.extend(keywords)
+    request.language = f"languageConstants/{lang_id}"
+    request.geo_target_constants.extend(f"geoTargetConstants/{g}" for g in geo_ids)
+    request.keyword_plan_network = client.enums.KeywordPlanNetworkEnum.GOOGLE_SEARCH
+    rows = []
+    response = client.get_service("KeywordPlanIdeaService").generate_keyword_historical_metrics(request=request)
+    for item in response.results:
+        m = item.keyword_metrics
+        for text in [item.text, *item.close_variants]:
+            rows.append({
+                "Keyword": text,
+                "Avg Monthly Searches": int(m.avg_monthly_searches or 0),
+                "Low Bid": round((m.low_top_of_page_bid_micros or 0) / 1_000_000, 2),
+                "High Bid": round((m.high_top_of_page_bid_micros or 0) / 1_000_000, 2),
+            })
+    return rows
 
 # ---------------- AUTO-FIX & CREATION MUTATIONS ----------------
 def apply_conversion_action_fix(customer_id: str, resource_name: str, fix_type: str):
@@ -2161,6 +2184,28 @@ with t_creator:
     mode = st.radio("Mode:", ["Manual", "AI Powered"], horizontal=True)
     if mode == "AI Powered":
         ai_campaign.render(get_secret("GEMINI_API_KEY"), get_secret("PAGESPEED_API_KEY"), selected_account["name"])
+        acct = selected_account["customer_id"]
+        st.markdown("#### 📍 Keyword data ki location")
+        area = st.session_state.get("p1_result", {}).get("inputs", {}).get("area", "")
+        place = st.text_input("City / area / pincode search (e.g. Auckland):", value=area, key=f"p2_q_{acct}")
+        found = st.session_state.setdefault(f"p2_found_{acct}", {})
+        if st.button("Location dhoondo", key="p2_find") and place.strip():
+            try:
+                hits = search_locations(place.strip())
+                found.update(hits)
+                if not hits:
+                    st.warning("Kuch nahi mila. Sirf city ka naam likh kar try karo.")
+            except Exception as e:
+                st.error(f"Location search error: {e}")
+        picked = st.multiselect("Locations (max 10):", list(found), max_selections=10, key=f"p2_locs_{acct}")
+        geo_ids = [found[x].split("/")[-1] for x in picked]
+        if geo_ids:
+            ai_ads.render(get_secret("GEMINI_API_KEY"),
+                          lambda seeds, url: run_keyword_planner(acct, seeds, url, geo_ids, "1000"),
+                          lambda words: keyword_metrics(acct, words, geo_ids, "1000"),
+                          curr_sym, ", ".join(picked))
+        else:
+            st.info("Phase 2 ke liye kam se kam ek location dhoond kar select karo.")
     else:
         st.markdown("### 🚀 Campaign Creator (Safe `PAUSED` Mode)")
         st.caption("Har naya campaign default **`PAUSED`** state mein create hoga — Location, Language, aur Bidding Strategy properly attach hongi.")
