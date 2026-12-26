@@ -292,7 +292,7 @@ def generate_ai_text_safe(prompt, system_instruction: str = "", tools=None, temp
     if not api_key:
         return "⚠️ GEMINI_API_KEY missing hai."
     client = genai.Client(api_key=api_key)
-    models_to_try = ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+    models_to_try = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
     last_err = ""
     for mdl in models_to_try:
         try:
