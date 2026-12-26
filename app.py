@@ -9,6 +9,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
+import ai_campaign
 from google import genai
 from google.genai import types
 from google.ads.googleads.client import GoogleAdsClient
@@ -2157,176 +2158,180 @@ with t_kp:
 
 # ==================== TAB 7: CAMPAIGN CREATOR (PAUSED MODE) ====================
 with t_creator:
-    st.markdown("### 🚀 Campaign Creator (Safe `PAUSED` Mode)")
-    st.caption("Har naya campaign default **`PAUSED`** state mein create hoga — Location, Language, aur Bidding Strategy properly attach hongi.")
-    if not selected_account["customer_id"]:
-        st.info("Sidebar se client account select karo.")
+    mode = st.radio("Mode:", ["Manual", "AI Powered"], horizontal=True)
+    if mode == "AI Powered":
+        ai_campaign.render(get_secret("GEMINI_API_KEY"), get_secret("PAGESPEED_API_KEY"))
     else:
-        ctype = st.radio("Campaign Type:", ["Search", "Display", "Performance Max"], horizontal=True)
-        with st.expander("✨ AI se draft banao", expanded=True):
-            brief = st.text_area("Business / offer ke baare mein likho:", key="ai_brief")
-            ai_url = st.text_input("Website URL:", key="ai_url")
-            ai_lang = st.selectbox("Ad copy language:", list(LANGUAGE_CONSTANTS), key="ai_lang")
-            if st.button("Generate draft", disabled=not brief.strip()):
-                try:
-                    with st.spinner("AI draft bana raha hai..."):
-                        d = ai_campaign_draft(brief, ai_url, ctype, ai_lang)
-                    st.session_state["cr_kws"] = "\n".join(d.get("keywords", []))
-                    st.session_state["cr_hl"] = "\n".join(h for h in d.get("headlines", []) if len(h) <= 30)
-                    st.session_state["cr_ds"] = "\n".join(x for x in d.get("descriptions", []) if len(x) <= 90)
-                    st.session_state["cr_long"] = d.get("long_headline", "")[:90]
-                    st.session_state["cr_biz"] = d.get("business_name", "")[:25]
-                    st.session_state["cr_url"] = ai_url
-                except Exception as e:
-                    st.error(f"AI draft error: {e}")
-            st.caption("AI ka draft hai: submit se pehle har claim aur keyword check karo.")
-        acct = selected_account["customer_id"]
-        opts = {}
-        st.markdown("#### 📍 Locations (city, state, pincode, area)")
-        query = st.text_input("Location search (e.g. Auckland):", key=f"loc_q_{acct}")
-        found = st.session_state.setdefault(f"loc_found_{acct}", {})
-        if st.button("Search location") and query.strip():
-            try:
-                found.update(search_locations(query.strip()))
-            except Exception as e:
-                st.error(f"Location search error: {e}")
-        inc = st.multiselect("Target locations (khali = neeche wali Country):", list(found), key=f"inc_{acct}")
-        exc = st.multiselect("Exclude locations:", list(found), key=f"exc_{acct}")
-        opts["include"], opts["exclude"] = [found[x] for x in inc], [found[x] for x in exc]
-        if st.checkbox("Radius targeting"):
-            r1, r2, r3 = st.columns(3)
-            lat = r1.number_input("Latitude", -90.0, 90.0, 0.0, format="%.6f")
-            lng = r2.number_input("Longitude", -180.0, 180.0, 0.0, format="%.6f")
-            km = r3.number_input("Radius (km)", 1.0, 500.0, 10.0)
-            if lat or lng:
-                opts["radius"] = (lat, lng, km)
-        try:
-            goal_map = {f"{x['name']} ({x['category']})": x["resource_name"] for x in fetch_conversion_actions(acct)}
-        except Exception as e:
-            goal_map = {}
-            st.warning(f"Conversion actions load nahi hue: {e}")
-        goals = st.multiselect("🎯 Conversion Goals (khali = account default):", list(goal_map), key=f"goal_{acct}")
-        opts["goals"] = [goal_map[x] for x in goals]
-
-        if ctype == "Search":
-            with st.expander("⚙️ Search campaign settings"):
-                lines = lambda t: list(dict.fromkeys(x.strip() for x in t.splitlines() if x.strip()))
-                opts["interest"] = st.radio("Location option:", ["Presence", "Presence or interest"]) != "Presence"
-                opts["display_network"] = st.checkbox("Display Network expansion")
-                extra_langs = st.multiselect("Extra languages:", list(LANGUAGE_CONSTANTS))
-                opts["languages"] = [LANGUAGE_CONSTANTS[x] for x in extra_langs if x != st.session_state.get("cr_lang")]
-                opts["end"] = st.date_input("End date (optional):", value=None)
-                opts["days"] = st.multiselect("Ad schedule days (khali = 24x7):",
-                    ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"])
-                opts["hours"] = st.slider("Ad schedule hours:", 0, 24, (0, 24))
-                opts["no_devices"] = st.multiselect("Exclude devices:", ["MOBILE", "DESKTOP", "TABLET"])
-                opts["negatives"] = lines(st.text_area("Negative keywords (ek line mein ek):"))
-                opts["sitelinks"] = lines(st.text_area("Sitelinks (Text max 25 | https://url):"))
-                opts["callouts"] = lines(st.text_area("Callouts (ek line mein ek, max 25):"))
-                opts["path1"] = st.text_input("Display path 1:", max_chars=15)
-                opts["path2"] = st.text_input("Display path 2:", max_chars=15)
-                opts["tracking"] = st.text_input("Tracking template:")
-                opts["suffix"] = st.text_input("Final URL suffix:")
-        st.session_state["cr_opts"] = opts
-
-        if ctype != "Search":
-            with st.form("asset_campaign_form"):
-                name = st.text_input("Campaign Name:")
-                budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0,
-                                         value=500.0 if curr_code == "INR" else 20.0)
-                geo = st.selectbox("Target Country:", list(GEO_TARGETS))
-                lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS))
-                url = st.text_input("Final URL:", key="cr_url")
-                biz = st.text_input("Business Name (max 25):", key="cr_biz", max_chars=25)
-                hl = st.text_area("Headlines (ek line mein ek, max 30):", key="cr_hl")
-                long_hl = st.text_input("Long Headline (max 90):", key="cr_long", max_chars=90)
-                ds = st.text_area("Descriptions (ek line mein ek, max 90):", key="cr_ds")
-                photo = st.file_uploader("Marketing photo (kam se kam 1200x1200, subject center mein)", type=["jpg", "jpeg", "png"])
-                logo = st.file_uploader("Logo", type=["jpg", "jpeg", "png"])
-                if st.form_submit_button(f"Create PAUSED {ctype} campaign", type="primary", disabled=not write_ok):
-                    hls = list(dict.fromkeys(x.strip() for x in hl.splitlines() if x.strip()))
-                    dss = list(dict.fromkeys(x.strip() for x in ds.splitlines() if x.strip()))
-                    if not all([name, biz, long_hl, photo, logo]) or not url.startswith("https://") or len(hls) < 3 or len(dss) < 2:
-                        st.error("Sab fields, https:// URL, 3 headlines, 2 descriptions, photo aur logo zaroori hain.")
-                    elif any(len(x) > 30 for x in hls) or any(len(x) > 90 for x in dss) or min(map(len, dss)) > 60:
-                        st.error("Headline max 30, description max 90, aur ek description 60 chars tak ki ho.")
-                    else:
-                        with st.spinner("Campaign ban raha hai..."):
-                            ok, msg = create_paused_asset_campaign(
-                                selected_account["customer_id"], ctype, name, budget, GEO_TARGETS[geo],
-                                LANGUAGE_CONSTANTS[lang], url, biz, hls, long_hl, dss, photo, logo)
-                        (st.success if ok else st.error)(msg)
+        st.markdown("### 🚀 Campaign Creator (Safe `PAUSED` Mode)")
+        st.caption("Har naya campaign default **`PAUSED`** state mein create hoga — Location, Language, aur Bidding Strategy properly attach hongi.")
+        if not selected_account["customer_id"]:
+            st.info("Sidebar se client account select karo.")
         else:
-            with st.form("create_campaign_form"):
-                fc1, fc2 = st.columns(2)
-                with fc1:
-                    new_camp_name = st.text_input("Campaign Name:", placeholder="e.g., Search - Brand - India")
-                    new_budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0, value=500.0 if curr_code == "INR" else 20.0, step=5.0)
-                    new_bidding = st.selectbox(
-                        "Bidding Strategy:",
-                        ["Maximize Clicks", "Maximize Conversions", "Maximize Conversion Value", "Manual CPC"],
-                    )
-                    target_val = st.number_input(
-                        f"Optional Target ({curr_code} Max CPC / Target CPA / Target ROAS):",
-                        min_value=0.0,
-                        value=0.0,
-                        step=1.0,
-                    )
-                with fc2:
-                    new_geo = st.selectbox("Target Location (Country):", list(GEO_TARGETS.keys()), index=0, key="cr_geo")
-                    new_lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS.keys()), index=0, key="cr_lang")
-                    new_start_dt = st.date_input("Start Date:", date.today())
-                    include_partners = st.checkbox("Include Search Partners Network", value=False)
+            ctype = st.radio("Campaign Type:", ["Search", "Display", "Performance Max"], horizontal=True)
+            with st.expander("✨ AI se draft banao", expanded=True):
+                brief = st.text_area("Business / offer ke baare mein likho:", key="ai_brief")
+                ai_url = st.text_input("Website URL:", key="ai_url")
+                ai_lang = st.selectbox("Ad copy language:", list(LANGUAGE_CONSTANTS), key="ai_lang")
+                if st.button("Generate draft", disabled=not brief.strip()):
+                    try:
+                        with st.spinner("AI draft bana raha hai..."):
+                            d = ai_campaign_draft(brief, ai_url, ctype, ai_lang)
+                        st.session_state["cr_kws"] = "\n".join(d.get("keywords", []))
+                        st.session_state["cr_hl"] = "\n".join(h for h in d.get("headlines", []) if len(h) <= 30)
+                        st.session_state["cr_ds"] = "\n".join(x for x in d.get("descriptions", []) if len(x) <= 90)
+                        st.session_state["cr_long"] = d.get("long_headline", "")[:90]
+                        st.session_state["cr_biz"] = d.get("business_name", "")[:25]
+                        st.session_state["cr_url"] = ai_url
+                    except Exception as e:
+                        st.error(f"AI draft error: {e}")
+                st.caption("AI ka draft hai: submit se pehle har claim aur keyword check karo.")
+            acct = selected_account["customer_id"]
+            opts = {}
+            st.markdown("#### 📍 Locations (city, state, pincode, area)")
+            query = st.text_input("Location search (e.g. Auckland):", key=f"loc_q_{acct}")
+            found = st.session_state.setdefault(f"loc_found_{acct}", {})
+            if st.button("Search location") and query.strip():
+                try:
+                    found.update(search_locations(query.strip()))
+                except Exception as e:
+                    st.error(f"Location search error: {e}")
+            inc = st.multiselect("Target locations (khali = neeche wali Country):", list(found), key=f"inc_{acct}")
+            exc = st.multiselect("Exclude locations:", list(found), key=f"exc_{acct}")
+            opts["include"], opts["exclude"] = [found[x] for x in inc], [found[x] for x in exc]
+            if st.checkbox("Radius targeting"):
+                r1, r2, r3 = st.columns(3)
+                lat = r1.number_input("Latitude", -90.0, 90.0, 0.0, format="%.6f")
+                lng = r2.number_input("Longitude", -180.0, 180.0, 0.0, format="%.6f")
+                km = r3.number_input("Radius (km)", 1.0, 500.0, 10.0)
+                if lat or lng:
+                    opts["radius"] = (lat, lng, km)
+            try:
+                goal_map = {f"{x['name']} ({x['category']})": x["resource_name"] for x in fetch_conversion_actions(acct)}
+            except Exception as e:
+                goal_map = {}
+                st.warning(f"Conversion actions load nahi hue: {e}")
+            goals = st.multiselect("🎯 Conversion Goals (khali = account default):", list(goal_map), key=f"goal_{acct}")
+            opts["goals"] = [goal_map[x] for x in goals]
 
-                ag1, ag2, ag3 = st.columns(3)
-                with ag1:
-                    new_ag_name = st.text_input("Ad Group Name:", value="Ad Group 1", key="cr_ag")
-                with ag2:
-                    default_kw_match = st.selectbox("Default Match Type (unbracketed):", ["PHRASE", "EXACT", "BROAD"])
-                with ag3:
-                    new_final_url = st.text_input("Final Landing Page URL:", placeholder="https://example.com/offer", key="cr_url")
+            if ctype == "Search":
+                with st.expander("⚙️ Search campaign settings"):
+                    lines = lambda t: list(dict.fromkeys(x.strip() for x in t.splitlines() if x.strip()))
+                    opts["interest"] = st.radio("Location option:", ["Presence", "Presence or interest"]) != "Presence"
+                    opts["display_network"] = st.checkbox("Display Network expansion")
+                    extra_langs = st.multiselect("Extra languages:", list(LANGUAGE_CONSTANTS))
+                    opts["languages"] = [LANGUAGE_CONSTANTS[x] for x in extra_langs if x != st.session_state.get("cr_lang")]
+                    opts["end"] = st.date_input("End date (optional):", value=None)
+                    opts["days"] = st.multiselect("Ad schedule days (khali = 24x7):",
+                        ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"])
+                    opts["hours"] = st.slider("Ad schedule hours:", 0, 24, (0, 24))
+                    opts["no_devices"] = st.multiselect("Exclude devices:", ["MOBILE", "DESKTOP", "TABLET"])
+                    opts["negatives"] = lines(st.text_area("Negative keywords (ek line mein ek):"))
+                    opts["sitelinks"] = lines(st.text_area("Sitelinks (Text max 25 | https://url):"))
+                    opts["callouts"] = lines(st.text_area("Callouts (ek line mein ek, max 25):"))
+                    opts["path1"] = st.text_input("Display path 1:", max_chars=15)
+                    opts["path2"] = st.text_input("Display path 2:", max_chars=15)
+                    opts["tracking"] = st.text_input("Tracking template:")
+                    opts["suffix"] = st.text_input("Final URL suffix:")
+            st.session_state["cr_opts"] = opts
 
-                new_kws = st.text_area("Keywords (ek line mein ek — `[exact]` ya `\"phrase\"` supported):", height=95, key="cr_kws")
-                new_headlines = st.text_area("RSA Headlines (ek line mein ek, max 30 chars, kam se kam 3):", height=105, key="cr_hl")
-                new_descriptions = st.text_area("RSA Descriptions (ek line mein ek, max 90 chars, kam se kam 2):", height=85, key="cr_ds")
+            if ctype != "Search":
+                with st.form("asset_campaign_form"):
+                    name = st.text_input("Campaign Name:")
+                    budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0,
+                                             value=500.0 if curr_code == "INR" else 20.0)
+                    geo = st.selectbox("Target Country:", list(GEO_TARGETS))
+                    lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS))
+                    url = st.text_input("Final URL:", key="cr_url")
+                    biz = st.text_input("Business Name (max 25):", key="cr_biz", max_chars=25)
+                    hl = st.text_area("Headlines (ek line mein ek, max 30):", key="cr_hl")
+                    long_hl = st.text_input("Long Headline (max 90):", key="cr_long", max_chars=90)
+                    ds = st.text_area("Descriptions (ek line mein ek, max 90):", key="cr_ds")
+                    photo = st.file_uploader("Marketing photo (kam se kam 1200x1200, subject center mein)", type=["jpg", "jpeg", "png"])
+                    logo = st.file_uploader("Logo", type=["jpg", "jpeg", "png"])
+                    if st.form_submit_button(f"Create PAUSED {ctype} campaign", type="primary", disabled=not write_ok):
+                        hls = list(dict.fromkeys(x.strip() for x in hl.splitlines() if x.strip()))
+                        dss = list(dict.fromkeys(x.strip() for x in ds.splitlines() if x.strip()))
+                        if not all([name, biz, long_hl, photo, logo]) or not url.startswith("https://") or len(hls) < 3 or len(dss) < 2:
+                            st.error("Sab fields, https:// URL, 3 headlines, 2 descriptions, photo aur logo zaroori hain.")
+                        elif any(len(x) > 30 for x in hls) or any(len(x) > 90 for x in dss) or min(map(len, dss)) > 60:
+                            st.error("Headline max 30, description max 90, aur ek description 60 chars tak ki ho.")
+                        else:
+                            with st.spinner("Campaign ban raha hai..."):
+                                ok, msg = create_paused_asset_campaign(
+                                    selected_account["customer_id"], ctype, name, budget, GEO_TARGETS[geo],
+                                    LANGUAGE_CONSTANTS[lang], url, biz, hls, long_hl, dss, photo, logo)
+                            (st.success if ok else st.error)(msg)
+            else:
+                with st.form("create_campaign_form"):
+                    fc1, fc2 = st.columns(2)
+                    with fc1:
+                        new_camp_name = st.text_input("Campaign Name:", placeholder="e.g., Search - Brand - India")
+                        new_budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0, value=500.0 if curr_code == "INR" else 20.0, step=5.0)
+                        new_bidding = st.selectbox(
+                            "Bidding Strategy:",
+                            ["Maximize Clicks", "Maximize Conversions", "Maximize Conversion Value", "Manual CPC"],
+                        )
+                        target_val = st.number_input(
+                            f"Optional Target ({curr_code} Max CPC / Target CPA / Target ROAS):",
+                            min_value=0.0,
+                            value=0.0,
+                            step=1.0,
+                        )
+                    with fc2:
+                        new_geo = st.selectbox("Target Location (Country):", list(GEO_TARGETS.keys()), index=0, key="cr_geo")
+                        new_lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS.keys()), index=0, key="cr_lang")
+                        new_start_dt = st.date_input("Start Date:", date.today())
+                        include_partners = st.checkbox("Include Search Partners Network", value=False)
 
-                submitted = st.form_submit_button("✅ Create PAUSED Campaign in Google Ads", type="primary", disabled=not write_ok)
-                if submitted:
-                    kw_list = [k.strip() for k in new_kws.splitlines() if k.strip()]
-                    hl_list = [h.strip() for h in new_headlines.splitlines() if h.strip()]
-                    ds_list = [d.strip() for d in new_descriptions.splitlines() if d.strip()]
-                    bad_hl = [h for h in hl_list if len(h) > 30]
-                    bad_ds = [d for d in ds_list if len(d) > 90]
+                    ag1, ag2, ag3 = st.columns(3)
+                    with ag1:
+                        new_ag_name = st.text_input("Ad Group Name:", value="Ad Group 1", key="cr_ag")
+                    with ag2:
+                        default_kw_match = st.selectbox("Default Match Type (unbracketed):", ["PHRASE", "EXACT", "BROAD"])
+                    with ag3:
+                        new_final_url = st.text_input("Final Landing Page URL:", placeholder="https://example.com/offer", key="cr_url")
 
-                    if not new_camp_name or not new_ag_name or not new_final_url or len(hl_list) < 3 or len(ds_list) < 2:
-                        need = {"Campaign Name": new_camp_name, "Ad Group Name": new_ag_name, "Final URL": new_final_url,
-                                "3 Headlines": len(hl_list) >= 3, "2 Descriptions": len(ds_list) >= 2}
-                        st.error("Ye missing hai: " + ", ".join(k for k, v in need.items() if not v))
-                    elif bad_hl or bad_ds:
-                        st.error(f"Character limit exceed hui! Headlines >30 chars: {bad_hl} | Descriptions >90 chars: {bad_ds}")
-                    else:
-                        with st.spinner("Google Ads mein campaign ban raha hai..."):
-                            ok, msg = create_paused_search_campaign(
-                                selected_account["customer_id"],
-                                new_camp_name,
-                                new_budget,
-                                new_bidding,
-                                target_val,
-                                GEO_TARGETS[new_geo],
-                                LANGUAGE_CONSTANTS[new_lang],
-                                include_partners,
-                                new_start_dt,
-                                new_ag_name,
-                                kw_list,
-                                default_kw_match,
-                                new_final_url,
-                                hl_list,
-                                ds_list,
-                            )
-                            if ok:
-                                st.success(msg)
-                            else:
-                                st.error(msg)
+                    new_kws = st.text_area("Keywords (ek line mein ek — `[exact]` ya `\"phrase\"` supported):", height=95, key="cr_kws")
+                    new_headlines = st.text_area("RSA Headlines (ek line mein ek, max 30 chars, kam se kam 3):", height=105, key="cr_hl")
+                    new_descriptions = st.text_area("RSA Descriptions (ek line mein ek, max 90 chars, kam se kam 2):", height=85, key="cr_ds")
+
+                    submitted = st.form_submit_button("✅ Create PAUSED Campaign in Google Ads", type="primary", disabled=not write_ok)
+                    if submitted:
+                        kw_list = [k.strip() for k in new_kws.splitlines() if k.strip()]
+                        hl_list = [h.strip() for h in new_headlines.splitlines() if h.strip()]
+                        ds_list = [d.strip() for d in new_descriptions.splitlines() if d.strip()]
+                        bad_hl = [h for h in hl_list if len(h) > 30]
+                        bad_ds = [d for d in ds_list if len(d) > 90]
+
+                        if not new_camp_name or not new_ag_name or not new_final_url or len(hl_list) < 3 or len(ds_list) < 2:
+                            need = {"Campaign Name": new_camp_name, "Ad Group Name": new_ag_name, "Final URL": new_final_url,
+                                    "3 Headlines": len(hl_list) >= 3, "2 Descriptions": len(ds_list) >= 2}
+                            st.error("Ye missing hai: " + ", ".join(k for k, v in need.items() if not v))
+                        elif bad_hl or bad_ds:
+                            st.error(f"Character limit exceed hui! Headlines >30 chars: {bad_hl} | Descriptions >90 chars: {bad_ds}")
+                        else:
+                            with st.spinner("Google Ads mein campaign ban raha hai..."):
+                                ok, msg = create_paused_search_campaign(
+                                    selected_account["customer_id"],
+                                    new_camp_name,
+                                    new_budget,
+                                    new_bidding,
+                                    target_val,
+                                    GEO_TARGETS[new_geo],
+                                    LANGUAGE_CONSTANTS[new_lang],
+                                    include_partners,
+                                    new_start_dt,
+                                    new_ag_name,
+                                    kw_list,
+                                    default_kw_match,
+                                    new_final_url,
+                                    hl_list,
+                                    ds_list,
+                                )
+                                if ok:
+                                    st.success(msg)
+                                else:
+                                    st.error(msg)
 
 # ==================== TAB 8: AI ANALYST CHAT ====================
 with t_chat:

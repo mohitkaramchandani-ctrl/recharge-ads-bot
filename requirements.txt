@@ -3,3 +3,5 @@ pandas
 plotly
 google-genai
 google-ads>=35.2.0
+requests
+beautifulsoup4
