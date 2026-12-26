@@ -1,6 +1,9 @@
 import os
 import json
 import time
+import re
+from io import BytesIO
+from PIL import Image, ImageOps
 from datetime import date, timedelta
 import pandas as pd
 import plotly.express as px
@@ -255,7 +258,8 @@ def get_currency_symbol(code: str) -> str:
 
 def get_ads_client():
     config = {
-**({"developer_token": t} if (t := get_secret("GOOGLE_ADS_DEVELOPER_TOKEN")) else {}),        "client_id": get_secret("GOOGLE_ADS_CLIENT_ID"),
+        **({"developer_token": t} if (t := get_secret("GOOGLE_ADS_DEVELOPER_TOKEN")) else {}),
+        "client_id": get_secret("GOOGLE_ADS_CLIENT_ID"),
         "client_secret": get_secret("GOOGLE_ADS_CLIENT_SECRET"),
         "refresh_token": get_secret("GOOGLE_ADS_REFRESH_TOKEN"),
         "login_customer_id": get_secret("GOOGLE_ADS_LOGIN_CUSTOMER_ID").replace("-", "").strip(),
@@ -1279,6 +1283,150 @@ def create_paused_search_campaign(customer_id, camp_name, daily_budget_val, bidd
     except Exception as e:
         return False, f"Campaign Creation Error (kuch bhi create nahi hua): {e}"
 
+# ---------------- AI DRAFT + DISPLAY / PMAX ----------------
+def ai_campaign_draft(brief: str, url: str, ctype: str, lang: str):
+    prompt = (
+        f"Google Ads {ctype} draft in {lang}. Business brief: {brief}\nURL: {url}\n"
+        "Use only facts from the brief. No invented offers, prices or claims. Return ONLY JSON with keys: "
+        "business_name (<=25 chars), keywords (12 strings, use [exact] or \"phrase\"), "
+        "headlines (12, <=30 chars), long_headline (<=90), descriptions (4, <=90, first one <=60)."
+    )
+    raw = generate_ai_text_safe(prompt, temperature=0.4)
+    found = re.search(r"\{.*\}", raw, re.S)
+    if not found:
+        raise ValueError(raw)
+    return json.loads(found.group(0))
+
+def prep_image(upload, size, pad=False):
+    img = Image.open(upload).convert("RGB")
+    img = ImageOps.pad(img, size, color="white") if pad else ImageOps.fit(img, size)
+    buf = BytesIO()
+    img.save(buf, "JPEG", quality=85)
+    return buf.getvalue()
+
+def create_paused_asset_campaign(customer_id, ctype, name, budget, geo_id, lang_id, url,
+                                 business, headlines, long_headline, descriptions, photo, logo):
+    cid = customer_id.replace("-", "").strip()
+    try:
+        client = get_ads_client()
+        pmax = ctype == "Performance Max"
+        budget_rn = client.get_service("CampaignBudgetService").campaign_budget_path(cid, "-1")
+        camp_rn = client.get_service("CampaignService").campaign_path(cid, "-2")
+        ops = []
+
+        def new(field):
+            op = client.get_type("MutateOperation")
+            ops.append(op)
+            return getattr(op, field).create
+
+        b = new("campaign_budget_operation")
+        b.resource_name = budget_rn
+        b.name = f"Budget - {name} - {int(time.time())}"
+        b.amount_micros = round(budget * 100) * 10_000
+        b.explicitly_shared = False
+
+        c = new("campaign_operation")
+        c.resource_name = camp_rn
+        c.name = name
+        c.campaign_budget = budget_rn
+        c.status = client.enums.CampaignStatusEnum.PAUSED
+        c.contains_eu_political_advertising = (
+            client.enums.EuPoliticalAdvertisingStatusEnum.DOES_NOT_CONTAIN_EU_POLITICAL_ADVERTISING)
+        c.geo_target_type_setting.positive_geo_target_type = client.enums.PositiveGeoTargetTypeEnum.PRESENCE
+        if pmax:
+            c.advertising_channel_type = client.enums.AdvertisingChannelTypeEnum.PERFORMANCE_MAX
+            c.brand_guidelines_enabled = False
+            c._pb.maximize_conversions.SetInParent()
+        else:
+            c.advertising_channel_type = client.enums.AdvertisingChannelTypeEnum.DISPLAY
+            c.network_settings.target_content_network = True
+            c._pb.target_spend.SetInParent()
+
+        geo = new("campaign_criterion_operation")
+        geo.campaign = camp_rn
+        geo.location.geo_target_constant = f"geoTargetConstants/{geo_id}"
+        lang = new("campaign_criterion_operation")
+        lang.campaign = camp_rn
+        lang.language.language_constant = f"languageConstants/{lang_id}"
+
+        assets = []  # (field type, resource name)
+
+        def asset(field_type, text=None, data=None):
+            rn = client.get_service("AssetService").asset_path(cid, str(-10 - len(assets)))
+            a = new("asset_operation")
+            a.resource_name = rn
+            if data:
+                a.name = f"{name} {field_type} {int(time.time())}"
+                a.image_asset.data = data
+            else:
+                a.text_asset.text = text
+            assets.append((field_type, rn))
+            return rn
+
+        landscape = prep_image(photo, (1200, 628))
+        square = prep_image(photo, (1200, 1200))
+        logo_data = prep_image(logo, (1200, 1200), pad=True)
+
+        if pmax:
+            for text in headlines[:15]:
+                asset("HEADLINE", text)
+            asset("LONG_HEADLINE", long_headline)
+            for text in descriptions[:4]:
+                asset("DESCRIPTION", text)
+            asset("BUSINESS_NAME", business)
+            asset("MARKETING_IMAGE", data=landscape)
+            asset("SQUARE_MARKETING_IMAGE", data=square)
+            asset("LOGO", data=logo_data)
+            group_rn = client.get_service("AssetGroupService").asset_group_path(cid, "-3")
+            g = new("asset_group_operation")
+            g.resource_name = group_rn
+            g.name = f"{name} - Assets"
+            g.campaign = camp_rn
+            g.final_urls.append(url)
+            g.status = client.enums.AssetGroupStatusEnum.PAUSED
+            for field_type, rn in assets:
+                link = new("asset_group_asset_operation")
+                link.asset_group = group_rn
+                link.asset = rn
+                link.field_type = getattr(client.enums.AssetFieldTypeEnum, field_type)
+        else:
+            images = [asset("MARKETING_IMAGE", data=landscape), asset("SQUARE_MARKETING_IMAGE", data=square),
+                      asset("LOGO", data=logo_data)]
+            group_rn = client.get_service("AdGroupService").ad_group_path(cid, "-3")
+            g = new("ad_group_operation")
+            g.resource_name = group_rn
+            g.name = f"{name} - Ad Group"
+            g.campaign = camp_rn
+            g.type_ = client.enums.AdGroupTypeEnum.DISPLAY_STANDARD
+            g.status = client.enums.AdGroupStatusEnum.ENABLED
+            ad = new("ad_group_ad_operation")
+            ad.ad_group = group_rn
+            ad.status = client.enums.AdGroupAdStatusEnum.ENABLED
+            ad.ad.final_urls.append(url)
+            rda = ad.ad.responsive_display_ad
+
+            def text_asset(value):
+                item = client.get_type("AdTextAsset")
+                item.text = value
+                return item
+
+            for text in headlines[:5]:
+                rda.headlines.append(text_asset(text))
+            for text in descriptions[:5]:
+                rda.descriptions.append(text_asset(text))
+            rda.long_headline.text = long_headline
+            rda.business_name = business
+            for target, rn in zip((rda.marketing_images, rda.square_marketing_images, rda.square_logo_images), images):
+                item = client.get_type("AdImageAsset")
+                item.asset = rn
+                target.append(item)
+
+        client.get_service("GoogleAdsService").mutate(customer_id=cid, mutate_operations=ops)
+        fetch_campaign_metrics.clear()
+        return True, f"✅ {ctype} campaign `{name}` PAUSED mode mein ban gaya."
+    except Exception as e:
+        return False, f"Campaign Creation Error (kuch bhi create nahi hua): {e}"
+
 # ---------------- AI TOOLS ----------------
 def list_mcc_accounts() -> str:
     """Returns all active client accounts linked under the Recharge Trendd setter MCC."""
@@ -1846,79 +1994,125 @@ with t_kp:
 
 # ==================== TAB 7: CAMPAIGN CREATOR (PAUSED MODE) ====================
 with t_creator:
-    st.markdown("### 🚀 Search Campaign Creator (Safe `PAUSED` Mode)")
+    st.markdown("### 🚀 Campaign Creator (Safe `PAUSED` Mode)")
     st.caption("Har naya campaign default **`PAUSED`** state mein create hoga — Location, Language, aur Bidding Strategy properly attach hongi.")
     if not selected_account["customer_id"]:
         st.info("Sidebar se client account select karo.")
     else:
-        with st.form("create_campaign_form"):
-            fc1, fc2 = st.columns(2)
-            with fc1:
-                new_camp_name = st.text_input("Campaign Name:", placeholder="e.g., Search - Brand - India")
-                new_budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0, value=500.0, step=50.0)
-                new_bidding = st.selectbox(
-                    "Bidding Strategy:",
-                    ["Maximize Clicks", "Maximize Conversions", "Maximize Conversion Value", "Manual CPC"],
-                )
-                target_val = st.number_input(
-                    f"Optional Target ({curr_code} Max CPC / Target CPA / Target ROAS):",
-                    min_value=0.0,
-                    value=0.0,
-                    step=1.0,
-                )
-            with fc2:
-                new_geo = st.selectbox("Target Location (Country):", list(GEO_TARGETS.keys()), index=0, key="cr_geo")
-                new_lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS.keys()), index=0, key="cr_lang")
-                new_start_dt = st.date_input("Start Date:", date.today())
-                include_partners = st.checkbox("Include Search Partners Network", value=False)
+        ctype = st.radio("Campaign Type:", ["Search", "Display", "Performance Max"], horizontal=True)
+        with st.expander("✨ AI se draft banao", expanded=True):
+            brief = st.text_area("Business / offer ke baare mein likho:", key="ai_brief")
+            ai_url = st.text_input("Website URL:", key="ai_url")
+            ai_lang = st.selectbox("Ad copy language:", list(LANGUAGE_CONSTANTS), key="ai_lang")
+            if st.button("Generate draft", disabled=not brief.strip()):
+                try:
+                    with st.spinner("AI draft bana raha hai..."):
+                        d = ai_campaign_draft(brief, ai_url, ctype, ai_lang)
+                    st.session_state["cr_kws"] = "\n".join(d.get("keywords", []))
+                    st.session_state["cr_hl"] = "\n".join(h for h in d.get("headlines", []) if len(h) <= 30)
+                    st.session_state["cr_ds"] = "\n".join(x for x in d.get("descriptions", []) if len(x) <= 90)
+                    st.session_state["cr_long"] = d.get("long_headline", "")[:90]
+                    st.session_state["cr_biz"] = d.get("business_name", "")[:25]
+                    st.session_state["cr_url"] = ai_url
+                except Exception as e:
+                    st.error(f"AI draft error: {e}")
+            st.caption("AI ka draft hai: submit se pehle har claim aur keyword check karo.")
+        if ctype != "Search":
+            with st.form("asset_campaign_form"):
+                name = st.text_input("Campaign Name:")
+                budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0,
+                                         value=500.0 if curr_code == "INR" else 20.0)
+                geo = st.selectbox("Target Country:", list(GEO_TARGETS))
+                lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS))
+                url = st.text_input("Final URL:", key="cr_url")
+                biz = st.text_input("Business Name (max 25):", key="cr_biz", max_chars=25)
+                hl = st.text_area("Headlines (ek line mein ek, max 30):", key="cr_hl")
+                long_hl = st.text_input("Long Headline (max 90):", key="cr_long", max_chars=90)
+                ds = st.text_area("Descriptions (ek line mein ek, max 90):", key="cr_ds")
+                photo = st.file_uploader("Marketing photo (kam se kam 1200x1200, subject center mein)", type=["jpg", "jpeg", "png"])
+                logo = st.file_uploader("Logo", type=["jpg", "jpeg", "png"])
+                if st.form_submit_button(f"Create PAUSED {ctype} campaign", type="primary", disabled=not write_ok):
+                    hls = list(dict.fromkeys(x.strip() for x in hl.splitlines() if x.strip()))
+                    dss = list(dict.fromkeys(x.strip() for x in ds.splitlines() if x.strip()))
+                    if not all([name, biz, long_hl, photo, logo]) or not url.startswith("https://") or len(hls) < 3 or len(dss) < 2:
+                        st.error("Sab fields, https:// URL, 3 headlines, 2 descriptions, photo aur logo zaroori hain.")
+                    elif any(len(x) > 30 for x in hls) or any(len(x) > 90 for x in dss) or min(map(len, dss)) > 60:
+                        st.error("Headline max 30, description max 90, aur ek description 60 chars tak ki ho.")
+                    else:
+                        with st.spinner("Campaign ban raha hai..."):
+                            ok, msg = create_paused_asset_campaign(
+                                selected_account["customer_id"], ctype, name, budget, GEO_TARGETS[geo],
+                                LANGUAGE_CONSTANTS[lang], url, biz, hls, long_hl, dss, photo, logo)
+                        (st.success if ok else st.error)(msg)
+        else:
+            with st.form("create_campaign_form"):
+                fc1, fc2 = st.columns(2)
+                with fc1:
+                    new_camp_name = st.text_input("Campaign Name:", placeholder="e.g., Search - Brand - India")
+                    new_budget = st.number_input(f"Daily Budget ({curr_code}):", min_value=1.0, value=500.0 if curr_code == "INR" else 20.0, step=5.0)
+                    new_bidding = st.selectbox(
+                        "Bidding Strategy:",
+                        ["Maximize Clicks", "Maximize Conversions", "Maximize Conversion Value", "Manual CPC"],
+                    )
+                    target_val = st.number_input(
+                        f"Optional Target ({curr_code} Max CPC / Target CPA / Target ROAS):",
+                        min_value=0.0,
+                        value=0.0,
+                        step=1.0,
+                    )
+                with fc2:
+                    new_geo = st.selectbox("Target Location (Country):", list(GEO_TARGETS.keys()), index=0, key="cr_geo")
+                    new_lang = st.selectbox("Language:", list(LANGUAGE_CONSTANTS.keys()), index=0, key="cr_lang")
+                    new_start_dt = st.date_input("Start Date:", date.today())
+                    include_partners = st.checkbox("Include Search Partners Network", value=False)
 
-            ag1, ag2, ag3 = st.columns(3)
-            with ag1:
-                new_ag_name = st.text_input("Ad Group Name:", placeholder="e.g., Core Services")
-            with ag2:
-                default_kw_match = st.selectbox("Default Match Type (unbracketed):", ["PHRASE", "EXACT", "BROAD"])
-            with ag3:
-                new_final_url = st.text_input("Final Landing Page URL:", placeholder="https://example.com/offer")
+                ag1, ag2, ag3 = st.columns(3)
+                with ag1:
+                    new_ag_name = st.text_input("Ad Group Name:", placeholder="e.g., Core Services")
+                with ag2:
+                    default_kw_match = st.selectbox("Default Match Type (unbracketed):", ["PHRASE", "EXACT", "BROAD"])
+                with ag3:
+                    new_final_url = st.text_input("Final Landing Page URL:", placeholder="https://example.com/offer", key="cr_url")
 
-            new_kws = st.text_area("Keywords (ek line mein ek — `[exact]` ya `\"phrase\"` supported):", height=95)
-            new_headlines = st.text_area("RSA Headlines (ek line mein ek, max 30 chars, kam se kam 3):", height=105)
-            new_descriptions = st.text_area("RSA Descriptions (ek line mein ek, max 90 chars, kam se kam 2):", height=85)
+                new_kws = st.text_area("Keywords (ek line mein ek — `[exact]` ya `\"phrase\"` supported):", height=95, key="cr_kws")
+                new_headlines = st.text_area("RSA Headlines (ek line mein ek, max 30 chars, kam se kam 3):", height=105, key="cr_hl")
+                new_descriptions = st.text_area("RSA Descriptions (ek line mein ek, max 90 chars, kam se kam 2):", height=85, key="cr_ds")
 
-            submitted = st.form_submit_button("✅ Create PAUSED Campaign in Google Ads", type="primary", disabled=not write_ok)
-            if submitted:
-                kw_list = [k.strip() for k in new_kws.splitlines() if k.strip()]
-                hl_list = [h.strip() for h in new_headlines.splitlines() if h.strip()]
-                ds_list = [d.strip() for d in new_descriptions.splitlines() if d.strip()]
-                bad_hl = [h for h in hl_list if len(h) > 30]
-                bad_ds = [d for d in ds_list if len(d) > 90]
+                submitted = st.form_submit_button("✅ Create PAUSED Campaign in Google Ads", type="primary", disabled=not write_ok)
+                if submitted:
+                    kw_list = [k.strip() for k in new_kws.splitlines() if k.strip()]
+                    hl_list = [h.strip() for h in new_headlines.splitlines() if h.strip()]
+                    ds_list = [d.strip() for d in new_descriptions.splitlines() if d.strip()]
+                    bad_hl = [h for h in hl_list if len(h) > 30]
+                    bad_ds = [d for d in ds_list if len(d) > 90]
 
-                if not new_camp_name or not new_ag_name or not new_final_url or len(hl_list) < 3 or len(ds_list) < 2:
-                    st.error("Campaign Name, Ad Group, Final URL, kam se kam 3 Headlines aur 2 Descriptions zaroori hain.")
-                elif bad_hl or bad_ds:
-                    st.error(f"Character limit exceed hui! Headlines >30 chars: {bad_hl} | Descriptions >90 chars: {bad_ds}")
-                else:
-                    with st.spinner("Google Ads mein campaign ban raha hai..."):
-                        ok, msg = create_paused_search_campaign(
-                            selected_account["customer_id"],
-                            new_camp_name,
-                            new_budget,
-                            new_bidding,
-                            target_val,
-                            GEO_TARGETS[new_geo],
-                            LANGUAGE_CONSTANTS[new_lang],
-                            include_partners,
-                            new_start_dt,
-                            new_ag_name,
-                            kw_list,
-                            default_kw_match,
-                            new_final_url,
-                            hl_list,
-                            ds_list,
-                        )
-                        if ok:
-                            st.success(msg)
-                        else:
-                            st.error(msg)
+                    if not new_camp_name or not new_ag_name or not new_final_url or len(hl_list) < 3 or len(ds_list) < 2:
+                        st.error("Campaign Name, Ad Group, Final URL, kam se kam 3 Headlines aur 2 Descriptions zaroori hain.")
+                    elif bad_hl or bad_ds:
+                        st.error(f"Character limit exceed hui! Headlines >30 chars: {bad_hl} | Descriptions >90 chars: {bad_ds}")
+                    else:
+                        with st.spinner("Google Ads mein campaign ban raha hai..."):
+                            ok, msg = create_paused_search_campaign(
+                                selected_account["customer_id"],
+                                new_camp_name,
+                                new_budget,
+                                new_bidding,
+                                target_val,
+                                GEO_TARGETS[new_geo],
+                                LANGUAGE_CONSTANTS[new_lang],
+                                include_partners,
+                                new_start_dt,
+                                new_ag_name,
+                                kw_list,
+                                default_kw_match,
+                                new_final_url,
+                                hl_list,
+                                ds_list,
+                            )
+                            if ok:
+                                st.success(msg)
+                            else:
+                                st.error(msg)
 
 # ==================== TAB 8: AI ANALYST CHAT ====================
 with t_chat:
