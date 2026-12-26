@@ -9,7 +9,7 @@ from bs4 import BeautifulSoup
 
 from ai_campaign import ask, fetch
 
-RISKY = r"%|\bfda\b|guarantee|permanent|\bbest\b|#1|\byears?\b|\bfree\b|\boff\b|\$"
+RISKY = r"%|\bfda\b|guarantee|permanent|\bbest\b|\btop\b|\bleading\b|#1|\byears?\b|\bfree\b|\boff\b|\$"
 
 
 def site_links(url):
@@ -80,10 +80,29 @@ def build(api_key, result, planner, metrics, confirmed):
         g["keywords"] = [{"text": k["text"].strip('[]" '),
                           "match": "EXACT" if str(k.get("match", "")).upper() == "EXACT" else "PHRASE"}
                          for k in g["keywords"] if k.get("text")]
+    for g in groups:  # ek keyword ek hi baar
+        g["keywords"] = list({k["text"].lower(): k for k in reversed(g["keywords"])}.values())[::-1]
     keywords = [k["text"] for g in groups for k in g["keywords"]]
     for g in groups:
         g["headlines"] = clean(g.get("headlines"), 30, confirmed)[:15]
         g["descriptions"] = clean(g.get("descriptions"), 90, confirmed)[:4]
+    for g in groups:  # filter/limit ke baad kam pad jayein to aur mangwao
+        for _ in range(2):
+            if len(g["headlines"]) >= 15 and len(g["descriptions"]) >= 4:
+                break
+            words = [k["text"] for k in g["keywords"]][:8]
+            more = json.loads(ask(api_key,
+                f"Write 25 more Google Ads headlines (each under 28 characters) and 6 descriptions (each under 80) "
+                f"for ad group {g['name']}. Mix short (under 18) and long (25-28) headlines, use these keywords in "
+                f"several: {words}, add Book/Enquire CTAs. No numbers, prices, superlatives or new claims. "
+                f"Confirmed claims: {confirmed or 'none'}. Business: {json.dumps(base)}. "
+                f"Do not repeat: {g['headlines']}. " 'Return JSON {"headlines": [], "descriptions": []}')[0])
+            g["headlines"] = clean(g["headlines"] + more.get("headlines", []), 30, confirmed)[:15]
+            g["descriptions"] = clean(g["descriptions"] + more.get("descriptions", []), 90, confirmed)[:4]
+    if not clean(plan.get("callouts"), 25, confirmed):
+        plan["callouts"] = json.loads(ask(api_key, "Write 8 Google Ads callouts, each under 22 characters, only from "
+                                          f"these facts, no numbers or superlatives: {json.dumps(base)}. "
+                                          'Return JSON {"callouts": []}')[0]).get("callouts", [])
     for key in ("negatives_priority", "negatives_suggested"):
         plan[key] = [n for n in plan.get(key, []) if not blocks(n, keywords)]
     plan["sitelinks"] = [s for s in plan.get("sitelinks", [])
@@ -123,7 +142,8 @@ def render(api_key, planner, metrics, symbol, place):
     st.divider()
     st.markdown("### 🧩 Phase 2: Keywords, Ads aur Assets")
     free = st.checkbox("Free consultation milti hai", key="p2_free")
-    claims = st.text_area("Client ke confirmed offers/claims (sirf yahi numbers aur claims ads me aayenge):", key="p2_claims")
+    claims = st.text_area("Client ke confirmed offers/claims (sirf yahi numbers aur claims ads me aayenge):", key="p2_claims",
+                          placeholder="Asli claim likho, jaise: 15 minute sessions, 25+ years experience")
     if st.button("🚀 Keywords aur ads banao", type="primary"):
         try:
             with st.spinner("Keyword data aur ads ban rahe hain..."):
@@ -141,7 +161,12 @@ def render(api_key, planner, metrics, symbol, place):
     st.caption(f"Volume aur bid is location ke hain: {plan['place']}")
     if plan["place"] != place:
         st.warning("Location badal gayi hai. Naye data ke liye dobara 'Keywords aur ads banao' dabao.")
-    if plan["note"]:
+    if "PERMISSION_DENIED" in plan["note"] or "explorer" in plan["note"].lower():
+        st.error("Keyword Planner ki permission nahi hai, isliye volume aur bid khali hain. Google Cloud Console → "
+                 "Google Ads API → Overview me access level check karo. Explorer ho to Basic access apply karo.")
+        with st.expander("Technical error"):
+            st.code(plan["note"])
+    elif plan["note"]:
         st.warning(plan["note"])
 
     export = [f"# {plan.get('campaign_name', 'Search campaign')}", f"URL: {plan['url']}"]
