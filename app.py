@@ -1238,9 +1238,8 @@ def create_paused_search_campaign(customer_id, camp_name, daily_budget_val, bidd
         else:
             c._pb.manual_cpc.SetInParent()
 
-        geo = new("campaign_criterion_operation")
-        geo.campaign = camp_rn
-        geo.location.geo_target_constant = f"geoTargetConstants/{geo_id}"
+        opts = st.session_state.get("cr_opts", {})
+        add_targeting(new, client, camp_rn, geo_id, opts)
         lang = new("campaign_criterion_operation")
         lang.campaign = camp_rn
         lang.language.language_constant = f"languageConstants/{lang_id}"
@@ -1277,9 +1276,12 @@ def create_paused_search_campaign(customer_id, camp_name, daily_budget_val, bidd
                 asset.text = text.strip()
                 target.append(asset)
 
-        client.get_service("GoogleAdsService").mutate(customer_id=cid, mutate_operations=ops)
+        add_search_extras(client, new, cid, c, camp_rn, rsa, opts)
+        res = client.get_service("GoogleAdsService").mutate(customer_id=cid, mutate_operations=ops)
+        camp_real = res.mutate_operation_responses[1].campaign_result.resource_name
+        note = set_goal(client, cid, camp_real, camp_name, opts)
         fetch_campaign_metrics.clear()
-        return True, f"✅ `{camp_name}` PAUSED mode mein ban gaya ({len(keywords)} keywords)."
+        return True, f"🎉 Campaign `{camp_name}` ho gaya (PAUSED, {len(keywords)} keywords)! Google Ads me jaake check karein. Campaign ID: {str(camp_real).split('/')[-1]}. {note}"
     except Exception as e:
         return False, f"Campaign Creation Error (kuch bhi create nahi hua): {e}"
 
@@ -1342,9 +1344,8 @@ def create_paused_asset_campaign(customer_id, ctype, name, budget, geo_id, lang_
             c.network_settings.target_content_network = True
             c._pb.target_spend.SetInParent()
 
-        geo = new("campaign_criterion_operation")
-        geo.campaign = camp_rn
-        geo.location.geo_target_constant = f"geoTargetConstants/{geo_id}"
+        opts = st.session_state.get("cr_opts", {})
+        add_targeting(new, client, camp_rn, geo_id, opts)
         lang = new("campaign_criterion_operation")
         lang.campaign = camp_rn
         lang.language.language_constant = f"languageConstants/{lang_id}"
@@ -1421,11 +1422,166 @@ def create_paused_asset_campaign(customer_id, ctype, name, budget, geo_id, lang_
                 item.asset = rn
                 target.append(item)
 
-        client.get_service("GoogleAdsService").mutate(customer_id=cid, mutate_operations=ops)
+        res = client.get_service("GoogleAdsService").mutate(customer_id=cid, mutate_operations=ops)
+        camp_real = res.mutate_operation_responses[1].campaign_result.resource_name
+        note = set_goal(client, cid, camp_real, name, opts)
         fetch_campaign_metrics.clear()
-        return True, f"✅ {ctype} campaign `{name}` PAUSED mode mein ban gaya."
+        return True, f"🎉 {ctype} campaign `{name}` ho gaya (PAUSED)! Google Ads me jaake check karein. Campaign ID: {str(camp_real).split('/')[-1]}. {note}"
     except Exception as e:
         return False, f"Campaign Creation Error (kuch bhi create nahi hua): {e}"
+
+# ---------------- CREATOR SETTINGS ----------------
+def search_locations(query: str):
+    client = get_ads_client()
+    req = client.get_type("SuggestGeoTargetConstantsRequest")
+    req.locale = "en"
+    req.location_names.names.append(query)
+    res = client.get_service("GeoTargetConstantService").suggest_geo_target_constants(request=req)
+    return {f"{x.geo_target_constant.canonical_name} [{x.geo_target_constant.target_type}]":
+            x.geo_target_constant.resource_name for x in res.geo_target_constant_suggestions}
+
+def add_targeting(new, client, camp_rn, geo_id, opts):
+    include = opts.get("include", [])
+    radius = opts.get("radius")
+    if not include and not radius:
+        include = [f"geoTargetConstants/{geo_id}"]
+    for rn, negative in [(x, False) for x in include] + [(x, True) for x in opts.get("exclude", [])]:
+        crit = new("campaign_criterion_operation")
+        crit.campaign = camp_rn
+        crit.negative = negative
+        crit.location.geo_target_constant = rn
+    if radius:
+        lat, lng, km = radius
+        crit = new("campaign_criterion_operation")
+        crit.campaign = camp_rn
+        crit.proximity.geo_point.latitude_in_micro_degrees = round(lat * 1_000_000)
+        crit.proximity.geo_point.longitude_in_micro_degrees = round(lng * 1_000_000)
+        crit.proximity.radius = km
+        crit.proximity.radius_units = client.enums.ProximityRadiusUnitsEnum.KILOMETERS
+
+def add_search_extras(client, new, cid, campaign, camp_rn, rsa, opts):
+    if opts.get("interest"):
+        campaign.geo_target_type_setting.positive_geo_target_type = (
+            client.enums.PositiveGeoTargetTypeEnum.PRESENCE_OR_INTEREST)
+    campaign.network_settings.target_content_network = opts.get("display_network", False)
+    end = opts.get("end")
+    if end:
+        if "end_date_time" in type(campaign).pb(campaign).DESCRIPTOR.fields_by_name:
+            campaign.end_date_time = f"{end:%Y-%m-%d} 23:59:59"
+        else:
+            campaign.end_date = f"{end:%Y%m%d}"
+    campaign.tracking_url_template = opts.get("tracking", "")
+    campaign.final_url_suffix = opts.get("suffix", "")
+    rsa.path1 = opts.get("path1", "")
+    rsa.path2 = opts.get("path2", "")
+
+    def criterion():
+        crit = new("campaign_criterion_operation")
+        crit.campaign = camp_rn
+        return crit
+
+    for lang_id in opts.get("languages", []):
+        criterion().language.language_constant = f"languageConstants/{lang_id}"
+    for kw in opts.get("negatives", []):
+        crit = criterion()
+        crit.negative = True
+        match = "EXACT" if kw.startswith("[") else "PHRASE" if kw.startswith('"') else "BROAD"
+        crit.keyword.text = kw.strip('[]"')
+        crit.keyword.match_type = getattr(client.enums.KeywordMatchTypeEnum, match)
+    for day in opts.get("days", []):
+        crit = criterion()
+        crit.ad_schedule.day_of_week = getattr(client.enums.DayOfWeekEnum, day)
+        crit.ad_schedule.start_hour, crit.ad_schedule.end_hour = opts["hours"]
+        crit.ad_schedule.start_minute = client.enums.MinuteOfHourEnum.ZERO
+        crit.ad_schedule.end_minute = client.enums.MinuteOfHourEnum.ZERO
+    for device in opts.get("no_devices", []):
+        crit = criterion()
+        crit.device.type_ = getattr(client.enums.DeviceEnum, device)
+        crit.bid_modifier = 0.0
+
+    assets = [("SITELINK", x) for x in opts.get("sitelinks", [])] + [("CALLOUT", x) for x in opts.get("callouts", [])]
+    for i, (kind, value) in enumerate(assets):
+        rn = client.get_service("AssetService").asset_path(cid, str(-100 - i))
+        asset = new("asset_operation")
+        asset.resource_name = rn
+        if kind == "SITELINK":
+            text, _, link = value.partition("|")
+            asset.sitelink_asset.link_text = text.strip()
+            asset.final_urls.append(link.strip())
+        else:
+            asset.callout_asset.callout_text = value
+        item = new("campaign_asset_operation")
+        item.campaign = camp_rn
+        item.asset = rn
+        item.field_type = getattr(client.enums.AssetFieldTypeEnum, kind)
+
+def set_goal(client, cid, camp_rn, name, opts):
+    if not opts.get("goals"):
+        return "Conversion goal: account default."
+    try:
+        op = client.get_type("CustomConversionGoalOperation")
+        op.create.name = f"{name} goal {int(time.time())}"
+        op.create.conversion_actions.extend(opts["goals"])
+        op.create.status = client.enums.CustomConversionGoalStatusEnum.ENABLED
+        goal = client.get_service("CustomConversionGoalService").mutate_custom_conversion_goals(
+            customer_id=cid, operations=[op]).results[0].resource_name
+        service = client.get_service("ConversionGoalCampaignConfigService")
+        cfg = client.get_type("ConversionGoalCampaignConfigOperation")
+        cfg.update.resource_name = service.conversion_goal_campaign_config_path(cid, camp_rn.split("/")[-1])
+        cfg.update.custom_conversion_goal = goal
+        cfg.update.goal_config_level = client.enums.GoalConfigLevelEnum.CAMPAIGN
+        cfg.update_mask.paths.extend(["custom_conversion_goal", "goal_config_level"])
+        service.mutate_conversion_goal_campaign_configs(customer_id=cid, operations=[cfg])
+        return "Selected conversion goal set ho gaya."
+    except Exception as e:
+        return f"⚠️ Campaign ban gaya, par conversion goal set NAHI hua. UI me set karo. ({e})"
+
+# ---------------- MANAGE & HISTORY ----------------
+def gaql_rows(cid: str, query: str):
+    service = get_ads_client().get_service("GoogleAdsService")
+    return [row for batch in service.search_stream(customer_id=cid, query=query) for row in batch.results]
+
+def list_campaigns(cid: str):
+    rows = gaql_rows(cid, """
+        SELECT campaign.id, campaign.name, campaign.status, campaign_budget.id,
+               campaign_budget.amount_micros, campaign_budget.explicitly_shared
+        FROM campaign WHERE campaign.status != 'REMOVED' ORDER BY campaign.name
+    """)
+    return {f"{r.campaign.name} [{r.campaign.status.name}] ({r.campaign.id})": r for r in rows}
+
+def update_campaign(cid: str, campaign_id: int, status: str):
+    client = get_ads_client()
+    service = client.get_service("CampaignService")
+    op = client.get_type("CampaignOperation")
+    op.update.resource_name = service.campaign_path(cid, campaign_id)
+    op.update.status = getattr(client.enums.CampaignStatusEnum, status)
+    op.update_mask.paths.append("status")
+    service.mutate_campaigns(customer_id=cid, operations=[op])
+
+def update_budget(cid: str, budget_id: int, amount: float):
+    client = get_ads_client()
+    service = client.get_service("CampaignBudgetService")
+    op = client.get_type("CampaignBudgetOperation")
+    op.update.resource_name = service.campaign_budget_path(cid, budget_id)
+    op.update.amount_micros = round(amount * 100) * 10_000
+    op.update_mask.paths.append("amount_micros")
+    service.mutate_campaign_budgets(customer_id=cid, operations=[op])
+
+def change_history(cid: str):
+    since, until = date.today() - timedelta(days=14), date.today() + timedelta(days=1)
+    rows = gaql_rows(cid, f"""
+        SELECT change_event.change_date_time, change_event.user_email, change_event.change_resource_type,
+               change_event.resource_change_operation, change_event.changed_fields, campaign.name
+        FROM change_event
+        WHERE change_event.change_date_time BETWEEN '{since}' AND '{until}'
+        ORDER BY change_event.change_date_time DESC LIMIT 200
+    """)
+    return pd.DataFrame([{
+        "Time": r.change_event.change_date_time, "User": r.change_event.user_email,
+        "Campaign": r.campaign.name, "Item": r.change_event.change_resource_type.name,
+        "Action": r.change_event.resource_change_operation.name,
+        "Fields": ", ".join(r.change_event.changed_fields.paths),
+    } for r in rows])
 
 # ---------------- AI TOOLS ----------------
 def list_mcc_accounts() -> str:
@@ -1539,7 +1695,7 @@ if selected_account["customer_id"]:
         st.error(f"Campaign data error: {e}")
 
 # ---------------- 8 MODULAR TABS ----------------
-t_overview, t_aud, t_health, t_quality, t_waste, t_kp, t_creator, t_chat = st.tabs([
+t_overview, t_aud, t_health, t_quality, t_waste, t_kp, t_creator, t_chat, t_manage = st.tabs([
     "📊 Overview",
     "👥 Audience, Geo & Placements",
     "🩺 Tracking Health",
@@ -1548,6 +1704,7 @@ t_overview, t_aud, t_health, t_quality, t_waste, t_kp, t_creator, t_chat = st.ta
     "💡 Keyword Planner",
     "🚀 Campaign Creator",
     "🤖 AI Analyst",
+    "🛠️ Manage & Pacing",
 ])
 
 # ==================== TAB 1: OVERVIEW ====================
@@ -1584,6 +1741,10 @@ with t_overview:
                 k3.metric("Avg CTR", f"{t_ctr:.2f}%", pct_delta(t_ctr, p_ctr))
                 k4.metric("Conversions", f"{t_conv:,.2f}", pct_delta(t_conv, p_conv))
                 k5.metric("Avg CPA", f"{curr_sym}{t_cpa:,.2f}" if t_conv > 0 else "N/A", pct_delta(t_cpa, p_cpa) if t_conv > 0 else None, delta_color="inverse")
+                value = (df["ROAS"] * df["Spend"]).sum()
+                v1, v2 = st.columns(2)
+                v1.metric("Conv. Value", f"{curr_sym}{value:,.2f}")
+                v2.metric("ROAS", f"{value / t_spend:.2f}x" if t_spend > 0 else "N/A")
 
                 st.divider()
                 c1, c2 = st.columns(2)
@@ -1935,6 +2096,8 @@ with t_waste:
             st.divider()
             st.markdown(f"### 🚫 0-Conversion Search Terms (1-Click Negative Add) ({start_date} to {end_date})")
             w_df = fetch_wasted_search_terms(selected_account["customer_id"], str(start_date), str(end_date))
+            min_clicks = st.slider("Minimum clicks (kam data par negative mat lagao):", 1, 30, 3)
+            w_df = w_df[w_df["Clicks"] >= min_clicks] if not w_df.empty else w_df
             if w_df.empty:
                 st.success("✅ Is date range mein koi 0-conversion spending search term nahi mila!")
             else:
@@ -2017,6 +2180,55 @@ with t_creator:
                 except Exception as e:
                     st.error(f"AI draft error: {e}")
             st.caption("AI ka draft hai: submit se pehle har claim aur keyword check karo.")
+        acct = selected_account["customer_id"]
+        opts = {}
+        st.markdown("#### 📍 Locations (city, state, pincode, area)")
+        query = st.text_input("Location search (e.g. Auckland):", key=f"loc_q_{acct}")
+        found = st.session_state.setdefault(f"loc_found_{acct}", {})
+        if st.button("Search location") and query.strip():
+            try:
+                found.update(search_locations(query.strip()))
+            except Exception as e:
+                st.error(f"Location search error: {e}")
+        inc = st.multiselect("Target locations (khali = neeche wali Country):", list(found), key=f"inc_{acct}")
+        exc = st.multiselect("Exclude locations:", list(found), key=f"exc_{acct}")
+        opts["include"], opts["exclude"] = [found[x] for x in inc], [found[x] for x in exc]
+        if st.checkbox("Radius targeting"):
+            r1, r2, r3 = st.columns(3)
+            lat = r1.number_input("Latitude", -90.0, 90.0, 0.0, format="%.6f")
+            lng = r2.number_input("Longitude", -180.0, 180.0, 0.0, format="%.6f")
+            km = r3.number_input("Radius (km)", 1.0, 500.0, 10.0)
+            if lat or lng:
+                opts["radius"] = (lat, lng, km)
+        try:
+            goal_map = {f"{x['name']} ({x['category']})": x["resource_name"] for x in fetch_conversion_actions(acct)}
+        except Exception as e:
+            goal_map = {}
+            st.warning(f"Conversion actions load nahi hue: {e}")
+        goals = st.multiselect("🎯 Conversion Goals (khali = account default):", list(goal_map), key=f"goal_{acct}")
+        opts["goals"] = [goal_map[x] for x in goals]
+
+        if ctype == "Search":
+            with st.expander("⚙️ Search campaign settings"):
+                lines = lambda t: list(dict.fromkeys(x.strip() for x in t.splitlines() if x.strip()))
+                opts["interest"] = st.radio("Location option:", ["Presence", "Presence or interest"]) != "Presence"
+                opts["display_network"] = st.checkbox("Display Network expansion")
+                extra_langs = st.multiselect("Extra languages:", list(LANGUAGE_CONSTANTS))
+                opts["languages"] = [LANGUAGE_CONSTANTS[x] for x in extra_langs if x != st.session_state.get("cr_lang")]
+                opts["end"] = st.date_input("End date (optional):", value=None)
+                opts["days"] = st.multiselect("Ad schedule days (khali = 24x7):",
+                    ["MONDAY", "TUESDAY", "WEDNESDAY", "THURSDAY", "FRIDAY", "SATURDAY", "SUNDAY"])
+                opts["hours"] = st.slider("Ad schedule hours:", 0, 24, (0, 24))
+                opts["no_devices"] = st.multiselect("Exclude devices:", ["MOBILE", "DESKTOP", "TABLET"])
+                opts["negatives"] = lines(st.text_area("Negative keywords (ek line mein ek):"))
+                opts["sitelinks"] = lines(st.text_area("Sitelinks (Text max 25 | https://url):"))
+                opts["callouts"] = lines(st.text_area("Callouts (ek line mein ek, max 25):"))
+                opts["path1"] = st.text_input("Display path 1:", max_chars=15)
+                opts["path2"] = st.text_input("Display path 2:", max_chars=15)
+                opts["tracking"] = st.text_input("Tracking template:")
+                opts["suffix"] = st.text_input("Final URL suffix:")
+        st.session_state["cr_opts"] = opts
+
         if ctype != "Search":
             with st.form("asset_campaign_form"):
                 name = st.text_input("Campaign Name:")
@@ -2068,7 +2280,7 @@ with t_creator:
 
                 ag1, ag2, ag3 = st.columns(3)
                 with ag1:
-                    new_ag_name = st.text_input("Ad Group Name:", placeholder="e.g., Core Services")
+                    new_ag_name = st.text_input("Ad Group Name:", value="Ad Group 1", key="cr_ag")
                 with ag2:
                     default_kw_match = st.selectbox("Default Match Type (unbracketed):", ["PHRASE", "EXACT", "BROAD"])
                 with ag3:
@@ -2087,7 +2299,9 @@ with t_creator:
                     bad_ds = [d for d in ds_list if len(d) > 90]
 
                     if not new_camp_name or not new_ag_name or not new_final_url or len(hl_list) < 3 or len(ds_list) < 2:
-                        st.error("Campaign Name, Ad Group, Final URL, kam se kam 3 Headlines aur 2 Descriptions zaroori hain.")
+                        need = {"Campaign Name": new_camp_name, "Ad Group Name": new_ag_name, "Final URL": new_final_url,
+                                "3 Headlines": len(hl_list) >= 3, "2 Descriptions": len(ds_list) >= 2}
+                        st.error("Ye missing hai: " + ", ".join(k for k, v in need.items() if not v))
                     elif bad_hl or bad_ds:
                         st.error(f"Character limit exceed hui! Headlines >30 chars: {bad_hl} | Descriptions >90 chars: {bad_ds}")
                     else:
@@ -2177,3 +2391,60 @@ with t_chat:
             f"{selected_account['name'].replace(' ', '_')}_gaql.csv",
             "text/csv",
         )
+
+# ==================== TAB 9: MANAGE, PACING, HISTORY ====================
+with t_manage:
+    cid = selected_account["customer_id"]
+    if not cid:
+        st.info("Sidebar se client account select karo.")
+    else:
+        st.markdown("### ▶️ Enable / Pause aur Budget")
+        try:
+            options = list_campaigns(cid)
+            if options:
+                row = options[st.selectbox("Campaign:", list(options), key=f"mg_{cid}")]
+                budget = row.campaign_budget.amount_micros / 1_000_000
+                if row.campaign_budget.explicitly_shared:
+                    st.warning("Ye shared budget hai: badlav dusri campaigns par bhi lagega.")
+                new_budget = st.number_input(f"Daily budget ({curr_code}):", min_value=0.01,
+                                             value=max(budget, 0.01), key=f"bud_{cid}_{row.campaign.id}")
+                sure = st.checkbox("Haan, live account me change karna hai", key=f"sure_{cid}_{row.campaign.id}")
+                locked = not (write_ok and sure)
+                b1, b2, b3 = st.columns(3)
+                action = None
+                if b1.button("▶️ Enable", disabled=locked):
+                    action = lambda: update_campaign(cid, row.campaign.id, "ENABLED")
+                if b2.button("⏸️ Pause", disabled=locked):
+                    action = lambda: update_campaign(cid, row.campaign.id, "PAUSED")
+                if b3.button("💰 Update budget", disabled=locked):
+                    action = lambda: update_budget(cid, row.campaign_budget.id, new_budget)
+                if action:
+                    action()
+                    st.cache_data.clear()
+                    st.success("Ho gaya! Google Ads me check karein.")
+        except Exception as e:
+            st.error(f"Manage error: {e}")
+
+        st.markdown("### 📈 Is mahine ki Budget Pacing")
+        try:
+            last = date.today() - timedelta(days=1)
+            first = last.replace(day=1)
+            month_days = ((first + timedelta(days=32)).replace(day=1) - first).days
+            mtd = fetch_campaign_metrics(cid, str(first), str(last))
+            if not mtd.empty:
+                pace = mtd[mtd["Status"] == "ENABLED"][["Campaign", "Daily Budget", "Spend"]].copy()
+                pace["Projected"] = (pace["Spend"] / last.day * month_days).round(2)
+                pace["Pacing %"] = (pace["Projected"] / (pace["Daily Budget"] * month_days) * 100).round(1)
+                st.dataframe(pace, use_container_width=True, hide_index=True)
+                st.caption(f"{first} se {last} tak. Beech me budget badla ho ya campaign naya ho to % andaza hai.")
+            else:
+                st.info("Is mahine ka data nahi mila.")
+        except Exception as e:
+            st.error(f"Pacing error: {e}")
+
+        st.markdown("### 🕓 Change History (14 din)")
+        if st.button("Load change history"):
+            try:
+                st.dataframe(change_history(cid), use_container_width=True, hide_index=True)
+            except Exception as e:
+                st.error(f"History error: {e}")
