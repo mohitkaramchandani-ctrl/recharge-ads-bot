@@ -2160,7 +2160,7 @@ with t_kp:
 with t_creator:
     mode = st.radio("Mode:", ["Manual", "AI Powered"], horizontal=True)
     if mode == "AI Powered":
-        ai_campaign.render(get_secret("GEMINI_API_KEY"), get_secret("PAGESPEED_API_KEY"))
+        ai_campaign.render(get_secret("GEMINI_API_KEY"), get_secret("PAGESPEED_API_KEY"), selected_account["name"])
     else:
         st.markdown("### 🚀 Campaign Creator (Safe `PAUSED` Mode)")
         st.caption("Har naya campaign default **`PAUSED`** state mein create hoga — Location, Language, aur Bidding Strategy properly attach hongi.")

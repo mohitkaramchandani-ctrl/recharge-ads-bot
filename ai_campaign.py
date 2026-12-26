@@ -84,11 +84,19 @@ def page_speed(url, key):
         res.raise_for_status()
         lh = res.json()["lighthouseResult"]
         audits = lh["audits"]
+        num = lambda k: audits[k]["numericValue"]
+        issues = []
+        for audit in audits.values():
+            saving = audit.get("metricSavings") or {}
+            gain = saving.get("LCP", 0) + saving.get("TBT", 0) + saving.get("FCP", 0)
+            if gain > 0 and (audit.get("score") if audit.get("score") is not None else 1) < 0.9:
+                issues.append((gain, f"{audit['title']} {audit.get('displayValue', '')}".strip()))
         return {
             "score": round(lh["categories"]["performance"]["score"] * 100),
-            "LCP": audits["largest-contentful-paint"]["displayValue"],
-            "CLS": audits["cumulative-layout-shift"]["displayValue"],
-            "TBT": audits["total-blocking-time"]["displayValue"],
+            "LCP_seconds": round(num("largest-contentful-paint") / 1000, 1),
+            "CLS": round(num("cumulative-layout-shift"), 2),
+            "TBT_ms": round(num("total-blocking-time")),
+            "issues": [text for _, text in sorted(issues, reverse=True)[:6]],
         }
     except Exception as e:
         code = getattr(getattr(e, "response", None), "status_code", type(e).__name__)
@@ -130,9 +138,10 @@ def analyse(api_key, url, inputs, speed_key):
         f"CLIENT INPUTS: {json.dumps(known)}\nPAGESPEED: {json.dumps(speed)}\nPAGE: {json.dumps(page)}\n"
         "relevance, missing, cta_feedback and fixes must be ONLY about the landing page itself. Never list blank "
         "client inputs or budget as a problem. Each fix says what to change, why, and how. "
+        "Never suggest before/after photos. List claims the client must verify (approvals, years, prices) in policy_warnings. "
         "Write every text value in simple Roman-script Hinglish, not English sentences. "
         "Return JSON: {business_name, industry, location, services:[], usps:[], audience, "
-        "brand_tone, relevance, missing:[], cta_feedback, fixes:[top 5 in priority order], "
+        "brand_tone, relevance, missing:[], cta_feedback, fixes:[top 5 in priority order, each {change, why, how, impact: High|Medium|Low}], "
         "policy_warnings:[Google Ads policy risks], outlook}"
     )
     data = json.loads(ask(api_key, prompt)[0])
@@ -144,6 +153,8 @@ def competitors(api_key, result, urls):
     if urls:  # free aur asli: diye hue competitor pages padho
         pages = []
         for url in urls[:4]:
+            if "://" not in url:
+                url = "https://" + url
             try:
                 page = parse_page(*fetch(url))
                 page["text"] = page["text"][:2500]
@@ -157,7 +168,8 @@ def competitors(api_key, result, urls):
             f"OUR BUSINESS: {json.dumps(ai)}\nCOMPETITORS: {json.dumps(pages)}"
         )
         config = types.GenerateContentConfig(temperature=0.2)
-        res = genai.Client(api_key=api_key).models.generate_content(model=MODELS[0], contents=prompt, config=config)
+        client = genai.Client(api_key=api_key)
+        res = client.models.generate_content(model=MODELS[0], contents=prompt, config=config)
         return res.text, {}
     area = result["inputs"]["area"] or ai.get("location", "")
     prompt = (
@@ -169,8 +181,39 @@ def competitors(api_key, result, urls):
     return ask(api_key, prompt, search=True)
 
 
-def render(api_key, speed_key=""):
+# metric: (label, good <=, poor >, unit)
+LIMITS = {"LCP_seconds": ("LCP (main content dikhne ka time)", 2.5, 4, " s"),
+          "TBT_ms": ("TBT (page atakne ka time)", 200, 600, " ms"),
+          "CLS": ("CLS (layout hilna)", 0.1, 0.25, "")}
+
+
+def speed_table(speed):
+    score = speed["score"]
+    mark = "🟢 Good" if score >= 90 else "🟡 Sudhaar chahiye" if score >= 50 else "🔴 Kharab"
+    rows = ["| Metric | Abhi | Good | Kharab | Status |", "|---|---|---|---|---|",
+            f"| Mobile score | {score} | 90-100 | 50 se kam | {mark} |"]
+    for key, (label, good, poor, unit) in LIMITS.items():
+        value = speed[key]
+        mark = "🟢 Good" if value <= good else "🟡 Sudhaar chahiye" if value <= poor else "🔴 Kharab"
+        rows.append(f"| {label} | {value}{unit} | {good}{unit} tak | {poor}{unit} se upar | {mark} |")
+    return "\n".join(rows)
+
+
+def readiness(page, speed):
+    """App ka apna checklist score (Google ka score nahi)."""
+    checks = [(page["https"], 10, "HTTPS lagao"), (page["mobile_viewport"], 10, "Page mobile friendly banao"),
+              (page["gtm"] or page["google_tag"], 20, "GTM / Google tag lagao"),
+              (page["forms"] > 0, 15, "Lead form lagao"), (bool(page["ctas"]), 10, "Saaf CTA lagao"),
+              (bool(page["phones"]), 10, "Click-to-call number lagao"),
+              (speed.get("score", 0) >= 50, 15, "Mobile speed score 50 se upar lao"),
+              (speed.get("score", 0) >= 90, 10, "Mobile speed score 90 tak le jao")]
+    return sum(w for ok, w, _ in checks if ok), [fix for ok, _, fix in checks if not ok]
+
+
+def render(api_key, speed_key="", account=""):
     st.markdown("### ✨ AI Powered Search Campaign: Phase 1 (Analysis)")
+    if account:
+        st.warning(f"Selected Google Ads account: **{account}**. Website isi client ki honi chahiye.")
     url = st.text_input("Website / Landing page URL:", key="p1_url", placeholder="https://")
     a, b = st.columns(2)
     goal = a.selectbox("Goal:", ["Lead form", "Phone call", "Online sale", "Store visit"], key="p1_goal")
@@ -191,8 +234,7 @@ def render(api_key, speed_key=""):
                 with st.spinner("Competitors dhoondh raha hoon..."):
                     result["competitors"] = competitors(api_key, result, rivals.split())
             except Exception as e:
-                result["competitors"] = ("Auto search nahi chala (free plan par Google Search aksar band hota hai). "
-                                         f"Upar competitor URLs daal kar dobara analyse karo.\n\n`{e}`", {})
+                result["competitors"] = (f"Competitor research nahi ho payi. URLs check karke dobara try karo.\n\n`{e}`", {})
             st.session_state["p1_result"] = result
         except Exception as e:
             st.error(f"Analysis error: {e}")
@@ -218,18 +260,40 @@ def render(api_key, speed_key=""):
     show("Colors (page code se andaza)", ", ".join(page["colors"]))
 
     st.markdown("#### 🩺 Landing Page Audit")
+    score, todo = readiness(page, speed)
+    st.metric("Launch Readiness (app checklist)", f"{score}/100")
+    if todo:
+        st.markdown("**Score badhane ke liye:** " + " • ".join(todo))
     if "error" in speed:
         st.info(speed["error"])
     else:
-        for col, (name, value) in zip(st.columns(4), speed.items()):
-            col.metric("Mobile score" if name == "score" else name, value)
+        st.markdown(speed_table(speed))
+        if speed["issues"]:
+            st.markdown("**Speed issues (Google PageSpeed se, developer ko bhejo):**\n" +
+                        "\n".join(f"- {i}" for i in speed["issues"]))
     checks = {"HTTPS": page["https"], "Mobile viewport": page["mobile_viewport"], "CTA": bool(page["ctas"]),
               "Click-to-call": bool(page["phones"]), "Form (page code me)": page["forms"] > 0,
               "GTM / Google tag": page["gtm"] or page["google_tag"]}
     st.markdown("  \n".join(f"{'✅' if ok else '❌'} {name}" for name, ok in checks.items()))
     st.caption("Tag milne ka matlab ye nahi ki conversion tracking chal rahi hai. Tracking Health tab me check karo.")
-    for key in ("relevance", "cta_feedback", "missing", "fixes", "outlook"):
-        show(key.replace("_", " ").title(), ai.get(key))
+    show("Relevance", ai.get("relevance"))
+    show("CTA Feedback", ai.get("cta_feedback"))
+    show("Missing", ai.get("missing"))
+    st.markdown("#### 🔧 Fixes (priority order)")
+    report = [f"# Landing page report: {result['url']}", f"Readiness: {score}/100"]
+    if "error" not in speed:
+        report.append(speed_table(speed))
+    for n, fix in enumerate(ai.get("fixes") or [], 1):
+        if not isinstance(fix, dict):
+            fix = {"change": str(fix)}
+        icon = {"High": "🔴", "Medium": "🟡", "Low": "🟢"}.get(fix.get("impact"), "⚪")
+        body = (f"**{n}. {fix.get('change', '')}** {icon} {fix.get('impact', '')}\n\n"
+                f"**Kyun:** {fix.get('why', '—')}\n\n**Kaise:** {fix.get('how', '—')}")
+        with st.container(border=True):
+            st.markdown(body)
+        report.append(body)
+    show("Outlook", ai.get("outlook"))
+    st.download_button("📥 Client report download", "\n\n".join(report), "landing_page_report.md")
     if ai.get("policy_warnings"):
         st.warning("Policy risk:\n" + "\n".join(f"- {w}" for w in ai["policy_warnings"]))
 
